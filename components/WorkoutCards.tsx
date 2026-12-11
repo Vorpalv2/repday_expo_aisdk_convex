@@ -26,6 +26,7 @@ type Props = {
   };
   onStep: (mi:number,si:number,field:'weight'|'reps',direction:1|-1)=>void;
   onComplete: (mi:number,si:number)=>void;
+  onCompleteAll: (mi:number)=>void;
   onFinish: ()=>void;
   onAdd: (mi:number)=>void;
   onRemove: (mi:number,si:number)=>void;
@@ -99,7 +100,10 @@ export function WorkoutCards(p:Props) {
                   <Pressable accessibilityRole="button" accessibilityLabel={`Increase ${field} by ${field==='weight'?'2.5 kilograms':'1'}`} onPress={()=>p.onStep(mi,si,field,1)} style={[s.stepButton,{backgroundColor:c.surface}]}><Text style={{fontSize:26,color:c.blue}}>+</Text></Pressable>
                 </View><Text style={[labelStyle,{fontSize:11}]}>{field==='weight'?`${p.unit} · ± 2.5 kg`:'reps · ± 1 rep'}</Text></View>;
               })}</View>
-              <Pressable accessibilityRole="button" accessibilityLabel={exerciseComplete?primaryLabel:`${set.done?'Uncomplete':'Complete'} set ${si+1}`} accessibilityState={{disabled:primaryBlocked}} disabled={p.blocked} onPress={()=>{if(exerciseComplete){if(lastExercise)p.onFinish();else navigate(mi+1);}else p.onComplete(mi,si);}} style={[s.complete,{height:compact?44:52,marginTop:compact?8:12,backgroundColor:!exerciseComplete&&set.done?'#35a967':c.button,opacity:primaryBlocked?0.45:1}]}><Text style={{color:!exerciseComplete&&set.done?'#fff':c.buttonText,fontSize:17,fontWeight:'800'}}>{exerciseComplete?`${primaryLabel}  ›`:`✓  ${primaryLabel}`}</Text></Pressable></>}
+              {exerciseComplete?<Pressable accessibilityRole="button" accessibilityLabel={primaryLabel} accessibilityState={{disabled:primaryBlocked}} disabled={p.blocked} onPress={()=>{if(lastExercise)p.onFinish();else navigate(mi+1);}} style={[s.complete,{height:compact?44:52,marginTop:compact?8:12,backgroundColor:c.button,opacity:primaryBlocked?0.45:1}]}><Text style={{color:c.buttonText,fontSize:17,fontWeight:'800'}}>{`${primaryLabel}  ›`}</Text></Pressable>:<View style={{flexDirection:'row',gap:8,marginTop:compact?8:12}}>
+                <Pressable accessibilityRole="button" accessibilityLabel={`${set.done?'Uncomplete':'Complete'} set ${si+1}`} accessibilityState={{disabled:primaryBlocked}} disabled={p.blocked} onPress={()=>p.onComplete(mi,si)} style={[s.complete,{flex:1.3,height:compact?44:52,marginTop:0,paddingHorizontal:10,backgroundColor:set.done?'#35a967':c.button,opacity:primaryBlocked?0.45:1}]}><Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8} style={{color:set.done?'#fff':c.buttonText,fontSize:16,fontWeight:'800'}}>{`✓  ${primaryLabel}`}</Text></Pressable>
+                <Pressable accessibilityRole="button" accessibilityLabel={`Complete all sets for ${move.name}`} accessibilityHint="Marks every set complete without starting the rest timer." accessibilityState={{disabled:p.blocked}} disabled={p.blocked} onPress={()=>p.onCompleteAll(mi)} style={[s.completeAll,{flex:1,height:compact?44:52,borderColor:c.blue,backgroundColor:c.surfaceAlt,opacity:p.blocked?0.45:1}]}><SetActionIcon kind="checkAll" color={c.blue} size={17}/><Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8} style={{color:c.blue,fontSize:15,fontWeight:'800'}}>Complete all</Text></Pressable>
+              </View>}</>}
 
             </View>
           </View>
@@ -121,5 +125,6 @@ const s=StyleSheet.create({
   stepper:{flex:1,minWidth:0,borderRadius:20,paddingHorizontal:6,paddingVertical:12,alignItems:'center',gap:4},
   stepRow:{flexDirection:'row',alignItems:'center',width:'100%',gap:2},stepButton:{width:40,height:44,borderRadius:22,alignItems:'center',justifyContent:'center'},
   complete:{height:52,borderRadius:27,alignItems:'center',justifyContent:'center',marginTop:12},
+  completeAll:{height:52,borderRadius:27,borderWidth:1.5,paddingHorizontal:10,flexDirection:'row',alignItems:'center',justifyContent:'center',gap:6},
   setActionIcon:{width:40,height:40,borderRadius:21,flexShrink:0,alignItems:'center',justifyContent:'center'},
 });

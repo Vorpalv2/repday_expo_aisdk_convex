@@ -8,6 +8,6 @@ export function MediaModeIcon({mode,color,size=21}:{mode:'image'|'gif';color:str
   </Svg>;
 }
 
-export function SetActionIcon({kind,color}:{kind:'plus'|'trash';color:string}) {
-  return <Svg width={19} height={19} viewBox="0 0 24 24"><Path d={kind==='plus'?'M12 5v14M5 12h14':'M4 7h16M10 11v6m4-6v6M5 7l1 13h12l1-13M9 7V4h6v3'} stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" fill="none"/></Svg>;
+export function SetActionIcon({kind,color,size=19}:{kind:'plus'|'trash'|'checkAll';color:string;size?:number}) {
+  return <Svg width={size} height={size} viewBox="0 0 24 24">{kind==='checkAll'?<><Path d="m2.5 12.5 4.2 4.2L15 8.5" stroke={color} strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round" fill="none"/><Path d="m9.5 12.5 4.2 4.2L22 8.5" stroke={color} strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round" fill="none"/></>:<Path d={kind==='plus'?'M12 5v14M5 12h14':'M4 7h16M10 11v6m4-6v6M5 7l1 13h12l1-13M9 7V4h6v3'} stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" fill="none"/>}</Svg>;
 }
