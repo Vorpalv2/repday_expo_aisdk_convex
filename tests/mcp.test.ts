@@ -19,6 +19,7 @@ async function mcpFixture(options: { premium?: boolean; manual?: boolean } = {})
   const records = new Map<string, any>();
   const cache = new Map<string, any>();
   let calls = 0;
+  let firestoreReads = 0;
 
   const fetch = async (input: string, opts: any = {}) => {
     if (++calls > 10) throw new Error(`Too many subrequests (${calls}) by single Worker invocation.`);
@@ -31,10 +32,26 @@ async function mcpFixture(options: { premium?: boolean; manual?: boolean } = {})
       return Response.json({ access_token: 'fixture-token', expires_in: 3600 });
     }
     if (url.hostname === 'redis.fixture') {
-      if (body[0] === 'EVAL') return Response.json({ result: 1 });
-      if (body[0] === 'GET') return Response.json({ result: cache.has(body[1]) ? JSON.stringify(cache.get(body[1])) : null });
-      if (body[0] === 'SET') { cache.set(body[1], JSON.parse(body[2])); return Response.json({ result: 'OK' }); }
-      if (body[0] === 'DEL') { cache.delete(body[1]); return Response.json({ result: 1 }); }
+      if (body[0] === 'EVAL') {
+        // AUTH_AND_LIMIT_SCRIPT has 3 keys (rate1, rate2, tokenCacheKey) and returns [allowed, cachedUid].
+        if (body[2] === 3) {
+          const cached = cache.get(body[5]);
+          return Response.json({ result: [1, typeof cached === 'string' ? cached : ''] });
+        }
+        return Response.json({ result: 1 });
+      }
+      if (body[0] === 'GET') {
+        const value = cache.get(body[1]);
+        return Response.json({ result: value === undefined ? null : value });
+      }
+      if (body[0] === 'SET') {
+        cache.set(body[1], body[2]);
+        return Response.json({ result: 'OK' });
+      }
+      if (body[0] === 'DEL') {
+        cache.delete(body[1]);
+        return Response.json({ result: 1 });
+      }
     }
     if (url.hostname === 'firestore.googleapis.com') {
       if (url.pathname.endsWith(':commit')) {
@@ -78,8 +95,10 @@ async function mcpFixture(options: { premium?: boolean; manual?: boolean } = {})
           });
         }
         if (typeof body.structuredQuery.limit === 'number') rows = rows.slice(0, body.structuredQuery.limit);
+        firestoreReads += rows.length;
         return Response.json(rows);
       }
+      firestoreReads += 1;
       const key = decodeURIComponent(url.pathname.split('/documents/')[1]);
       return records.has(key)
         ? Response.json({ name: `projects/fixture/databases/(default)/documents/${key}`, fields: records.get(key), updateTime: '2026-12-23T10:00:00.000000Z' })
@@ -176,7 +195,7 @@ async function mcpFixture(options: { premium?: boolean; manual?: boolean } = {})
     timeZone: 'Asia/Kolkata',
     restPreferenceSeconds: 90,
     splitsRevision: 4,
-    weeklyPlan: { '0': 'push-a', '1': null, '2': 'pull-a' },
+    weeklyPlan: { '0': 'pull-a', '1': 'pull-a', '2': 'pull-a', '3': 'pull-a', '4': 'pull-a', '5': 'pull-a', '6': 'pull-a' },
     restDays: {},
     scheduleOverrides: {},
     allTimeWeight: 50000,
@@ -267,7 +286,8 @@ async function mcpFixture(options: { premium?: boolean; manual?: boolean } = {})
     authReq,
     mcpReq,
     calls: () => calls,
-    resetCalls: () => { calls = 0; },
+    firestoreReads: () => firestoreReads,
+    resetCalls: () => { calls = 0; firestoreReads = 0; },
   };
 }
 
@@ -350,10 +370,21 @@ test('MCP protocol handshake, read tools, resources, and split/schedule writes s
   const notifRes = await mcpRoute.POST(f.mcpReq(token, { jsonrpc: '2.0', method: 'notifications/initialized' }));
   assert.equal(notifRes.status, 202);
 
-  // tools/list returns all 11 tools
+  // tools/list returns all 12 tools
   f.resetCalls();
   const toolsJson = await (await mcpRoute.POST(f.mcpReq(token, { jsonrpc: '2.0', id: 2, method: 'tools/list' }))).json();
-  assert.equal(toolsJson.result.tools.length, 11);
+  assert.equal(toolsJson.result.tools.length, 12);
+
+  // Warm get_today_workout uses only 2 Firestore doc reads (settings + today's split) and 0 auth reads!
+  f.resetCalls();
+  const todayRes = await mcpRoute.POST(f.mcpReq(token, { jsonrpc: '2.0', id: 21, method: 'tools/call', params: { name: 'get_today_workout', arguments: {} } }));
+  assert.equal(todayRes.status, 200);
+  const todayData = (await todayRes.json()).result.structuredContent;
+  assert.equal(todayData.isRestDay, false);
+  assert.equal(todayData.split.name, 'Pull A');
+  assert.equal(todayData.split.moves.length, 1);
+  assert.equal(f.firestoreReads(), 2);
+  assert.ok(f.calls() <= 10);
 
   // list_splits merges Firestore setTargets (65 kg on set 1)
   f.resetCalls();
@@ -364,7 +395,15 @@ test('MCP protocol handshake, read tools, resources, and split/schedule writes s
   assert.equal(splitsData.splits[0].moves[0].sets[0].weightKg, 65);
   assert.ok(f.calls() <= 10);
 
-  // get_exercise_progression computes top set, est 1RM, and PB
+  // First history call populates Redis cache; follow-up history/progression calls use 0 Firestore reads!
+  f.resetCalls();
+  const recentRes = await mcpRoute.POST(f.mcpReq(token, { jsonrpc: '2.0', id: 31, method: 'tools/call', params: { name: 'get_recent_workouts', arguments: { nameFilter: 'Push', limit: 5 } } }));
+  const recentData = (await recentRes.json()).result.structuredContent;
+  assert.equal(recentData.count, 1);
+  assert.equal(recentData.workouts[0].name, 'Push A');
+  assert.ok(f.calls() <= 10);
+
+  // Follow-up get_exercise_progression hits warm Redis history cache -> 0 Firestore reads!
   f.resetCalls();
   const progRes = await mcpRoute.POST(f.mcpReq(token, { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'get_exercise_progression', arguments: { exerciseName: 'bench press' } } }));
   const progData = (await progRes.json()).result.structuredContent;
@@ -372,6 +411,7 @@ test('MCP protocol handshake, read tools, resources, and split/schedule writes s
   assert.equal(progData.personalBest.weightKg, 65);
   assert.equal(progData.personalBest.reps, 8);
   assert.equal(progData.personalBest.setsInBestSession, 3);
+  assert.equal(f.firestoreReads(), 0);
   assert.ok(f.calls() <= 10);
 
   // update_split_targets updates targets, clears setTargets, and bumps splitsRevision within 10 calls

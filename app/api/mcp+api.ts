@@ -34,8 +34,9 @@ export async function DELETE() {
 
 export async function POST(request: Request) {
   let uid: string;
+  let warmAuth = false;
   try {
-    ({ uid } = await authenticateMcpRequest(request));
+    ({ uid, warmAuth } = await authenticateMcpRequest(request));
   } catch (error) {
     if (error instanceof ServerError) {
       const rpcCode = error.status === 401 ? -32001 : error.status === 402 ? -32002 : error.status === 429 ? -32003 : -32000;
@@ -59,7 +60,7 @@ export async function POST(request: Request) {
     if (body.length === 0 || body.length > 20) {
       return jsonResponse({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Batch must contain between 1 and 20 requests.' } }, 400);
     }
-    const results = (await Promise.all(body.map(item => handleMcpRpc(uid, item as JsonRpcRequest)))).filter(Boolean);
+    const results = (await Promise.all(body.map(item => handleMcpRpc(uid, item as JsonRpcRequest, { warmAuth })))).filter(Boolean);
     if (!results.length) return new Response(null, { status: 202, headers: CORS_HEADERS });
     return jsonResponse(results, 200);
   }
@@ -68,7 +69,7 @@ export async function POST(request: Request) {
     return jsonResponse({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid JSON-RPC request.' } }, 400);
   }
 
-  const response = await handleMcpRpc(uid, body as JsonRpcRequest);
+  const response = await handleMcpRpc(uid, body as JsonRpcRequest, { warmAuth });
   if (response === null) {
     return new Response(null, { status: 202, headers: CORS_HEADERS });
   }

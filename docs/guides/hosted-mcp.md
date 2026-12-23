@@ -12,7 +12,7 @@ If you’ve built a basic local MCP server before, you’re used to a Node.js sc
 flowchart LR
     A[AI Agent\nAntigravity / Claude / Cursor] -->|POST /api/mcp\nBearer rpd_mcp_...| B[app/api/mcp+api.ts]
     B --> C[lib/server/mcpAuth.ts\nSHA-256 hash lookup\nPlus check + Redis rate limit]
-    C --> D[lib/server/mcpServer.ts\nJSON-RPC 2.0 Streamable HTTP\n11 tools + 2 resources]
+    C --> D[lib/server/mcpServer.ts\nJSON-RPC 2.0 Streamable HTTP\n12 tools + 2 resources]
     D --> E[(Firestore REST\nusers/uid/...)]
     U[Repday Profile UI\nMcpAccessCard.tsx] -->|Firebase ID Token\nGET/POST/DELETE /api/mcp/token| F[app/api/mcp/token+api.ts]
     F --> C
@@ -48,9 +48,9 @@ Firebase ID tokens expire after 1 hour. MCP clients expect a static Bearer token
 3. **Why no `firestore.rules` change was needed:** `firestore.rules` is default-deny for top-level collections not explicitly matched, so clients can never read or write `mcpTokens` or `mcpUsers` — only the server Admin REST adapter can.
 4. **Every `/api/mcp` request runs `authenticateMcpRequest(request)`:**
    1. Checks `Authorization: Bearer rpd_mcp_...` format (rejects invalid shapes before touching Firestore).
-   2. Hashes the token with SHA-256 and reads `mcpTokens/{hash}` (1 read).
-   3. Calls `requirePremium(uid)` — reuses Repday’s existing Redis-cached billing check (`lib/server/billingCache.ts`), so both paid Plus and Complimentary accounts work, and expired accounts immediately receive HTTP `402`.
-   4. Enforces an atomic **60 requests/min** sliding-window limit in Upstash Redis (same single-`EVAL` Lua script pattern as `billingAuth.ts`).
+   2. Hashes the token with SHA-256 and runs **one atomic Upstash Redis Lua `EVAL`** that simultaneously checks the **60 req/min** sliding-window rate limit *and* reads any cached `uid` (`repday:mcp:token:v1:{hash}`, 15-min TTL, immediately deleted on rotate/revoke).
+   3. On a cache miss, reads `mcpTokens/{hash}` from Firestore (1 read) and caches it in Redis; warm calls do **0 Firestore auth reads**.
+   4. Calls `requirePremium(uid)` — reuses Repday’s existing Redis-cached billing check (`lib/server/billingCache.ts`), so both paid Plus and Complimentary accounts work, and expired accounts immediately receive HTTP `402`.
 5. **Account deletion without breaking the 10-call budget:** In `lib/server/billing.ts`, `delete-account+api` already uses exactly 10/10 outbound calls on a cold worker. Instead of adding an extra read, `purgeBillingRecords(uid)` appends `documentDelete('mcpUsers/' + uid)` into the existing `commitWrites` batch (0 extra HTTP calls), and deleting `billingAccounts/{uid}` immediately causes `requirePremium(uid)` to reject any leftover token with `402`.
 
 ---
@@ -94,8 +94,9 @@ Repday clients cache splits locally and only re-download them when `users/{uid}/
 - **Fix:** Because MCP is **Plus-only** (unlimited splits already verified by `requirePremium(uid)`), `commitSplitWithRevision()` writes the updated split (with `setTargets: {}` cleared) **and** atomically increments `splitsRevision` + updates `splitsMutationId` on `settings/main` in **one single `commitWrites` call**.
 - **Result:** Every single read and write tool stays at **6–9 subrequests worst-case cold** (and 3–6 warm), and connected Repday devices with Live Sync pick up agent edits instantly.
 
-### Summary of the 11 exposed tools
-- **Read (6):** `get_training_summary`, `list_splits`, `get_recent_workouts`, `get_exercise_progression` (includes Epley est. 1RM + PR), `get_personal_bests` (reuses `lib/personalBests.ts`), `search_exercises` (0 DB reads, searches `data/exercises.ts`).
+### Summary of the 12 exposed tools
+- **Read (7):** `get_today_workout` (**only 2 Firestore reads** — `settings/main` + today’s 1 split doc), `get_training_summary`, `list_splits`, `get_recent_workouts` (default `7`, max `30`, supports `nameFilter` like `"Pull"`), `get_exercise_progression` (default `20`, max `30`, Epley est. 1RM + PR), `get_personal_bests` (default `20`, max `30`, reuses `lib/personalBests.ts`), `search_exercises` (0 DB reads, searches `data/exercises.ts`).
+- **2-minute Redis history cache:** Recent history (`repday:mcp:history:v1:{uid}`, up to 30 sessions + `timeZone`/`weightUnit`) is cached for 120 seconds so follow-up calls to `get_recent_workouts`, `get_exercise_progression`, and `get_personal_bests` cost **0 Firestore reads**.
 - **Write (5):** `upsert_split`, `update_split_targets`, `set_weekly_plan` (accepts weekday names like `"Thursday"` and either split IDs or split names), `swap_today_and_tomorrow` (reuses `swapAdjacentScheduleOverrides`), `set_today_rest_day`.
 
 ---

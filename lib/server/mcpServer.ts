@@ -19,6 +19,66 @@ const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
 const SERVER_INFO = { name: 'repday', version: '1.0.0' };
 const WEEK_DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'] as const;
 const KG_TO_LB = 2.2046226218;
+const HISTORY_CACHE_SECONDS = 120;
+const HISTORY_CACHE_LIMIT = 30;
+
+type HistoryCachePayload = {
+  timeZone: string;
+  weightUnit: 'kg' | 'lb';
+  records: WorkoutRecord[];
+};
+
+const historyCacheKey = (uid: string) => `repday:mcp:history:v1:${uid}`;
+
+async function readHistoryCache(uid: string): Promise<HistoryCachePayload | null> {
+  const url = process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+  if (!url || !token) return null;
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(['GET', historyCacheKey(uid)]),
+      signal: AbortSignal.timeout(2000),
+    });
+    const payload = await response.json() as { result?: string | null; error?: string };
+    if (!response.ok || payload.error || typeof payload.result !== 'string') return null;
+    const parsed = JSON.parse(payload.result) as HistoryCachePayload;
+    if (!Array.isArray(parsed?.records)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function writeHistoryCache(uid: string, value: HistoryCachePayload): Promise<void> {
+  const url = process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+  if (!url || !token) return;
+  try {
+    await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(['SET', historyCacheKey(uid), JSON.stringify(value), 'EX', HISTORY_CACHE_SECONDS]),
+      signal: AbortSignal.timeout(2000),
+    });
+  } catch { /* Firestore remains authoritative if cache write fails. */ }
+}
+
+async function loadCachedHistory(uid: string, warmAuth: boolean): Promise<HistoryCachePayload> {
+  if (warmAuth) {
+    const hit = await readHistoryCache(uid);
+    if (hit) return hit;
+  }
+  const [settings, records] = await Promise.all([loadSettings(uid), loadHistory(uid, HISTORY_CACHE_LIMIT)]);
+  const payload: HistoryCachePayload = {
+    timeZone: settings.timeZone || 'Asia/Kolkata',
+    weightUnit: settings.weightUnit === 'lb' ? 'lb' : 'kg',
+    records,
+  };
+  await writeHistoryCache(uid, payload);
+  return payload;
+}
 
 export type JsonRpcRequest = {
   jsonrpc: '2.0';
@@ -233,19 +293,79 @@ async function listSplitsTool(uid: string) {
   };
 }
 
-const recentWorkoutsInput = z.object({
-  limit: z.number().int().min(1).max(50).optional(),
-});
-
-async function getRecentWorkoutsTool(uid: string, rawArgs: unknown) {
-  const { limit = 10 } = recentWorkoutsInput.parse(rawArgs ?? {});
-  const [settings, records] = await Promise.all([loadSettings(uid), loadHistory(uid, limit)]);
+async function getTodayWorkoutTool(uid: string) {
+  const settings = await loadSettings(uid);
   const timeZone = settings.timeZone || 'Asia/Kolkata';
   const unit = settings.weightUnit === 'lb' ? 'lb' : 'kg';
+  const weeklyPlan = normalizeWeeklyPlan(settings.weeklyPlan);
+  const restDays = (settings.restDays ?? {}) as RestDays;
+  const scheduleOverrides = (settings.scheduleOverrides ?? {}) as ScheduleOverrides;
+  const now = Date.now();
+  const todayKey = restDayKey(now, timeZone);
+  const todayRest = isRestDay(now, timeZone, weeklyPlan, restDays, scheduleOverrides);
+  if (todayRest) {
+    return { date: todayKey, timeZone, weightUnit: unit, isRestDay: true, split: null };
+  }
+
+  const focusDraft = settings.focusDraft;
+  const formatSplit = (split: Session, isTodayOnlyDraft = false) => ({
+    id: split.id,
+    name: split.name,
+    description: split.description ?? '',
+    isTodayOnlyDraft,
+    exerciseCount: split.moves.length,
+    totalSets: split.moves.reduce((sum, move) => sum + move.sets.length, 0),
+    moves: split.moves.map(move => ({
+      key: move.key,
+      name: move.name,
+      target: move.target ?? null,
+      equipment: move.equipment ?? null,
+      restSeconds: Number(move.restSeconds ?? settings.restPreferenceSeconds ?? 90),
+      sets: move.sets.map((set, index) => ({
+        setNumber: index + 1,
+        weightKg: Number(set.weight) || 0,
+        weightDisplay: displayWeightNumber(Number(set.weight) || 0, unit),
+        reps: Number(set.reps) || 0,
+      })),
+    })),
+  });
+
+  if (focusDraft?.session && focusDraft.day === new Date(now).toDateString()) {
+    return { date: todayKey, timeZone, weightUnit: unit, isRestDay: false, split: formatSplit(focusDraft.session, true) };
+  }
+
+  const todayScheduledId = effectiveSessionIdForDayKey(todayKey, weeklyPlan, restDays, scheduleOverrides) ?? settings.selectedSessionId ?? null;
+  if (!todayScheduledId) {
+    return { date: todayKey, timeZone, weightUnit: unit, isRestDay: false, split: null, note: 'No split is assigned for today.' };
+  }
+
+  const rawSplit = (await readDocument(`users/${uid}/splits/${encodeURIComponent(todayScheduledId)}`)) as SplitDocument | null;
+  if (!rawSplit?.data) {
+    return { date: todayKey, timeZone, weightUnit: unit, isRestDay: false, split: null, note: `Scheduled split (${todayScheduledId}) was not found.` };
+  }
+
+  const merged = (splitSessions([rawSplit]) as Session[])[0];
+  return { date: todayKey, timeZone, weightUnit: unit, isRestDay: false, split: formatSplit(merged, false) };
+}
+
+const recentWorkoutsInput = z.object({
+  limit: z.number().int().min(1).max(30).optional(),
+  nameFilter: z.string().min(1).max(120).optional(),
+});
+
+async function getRecentWorkoutsTool(uid: string, rawArgs: unknown, warmAuth: boolean) {
+  const { limit = 7, nameFilter } = recentWorkoutsInput.parse(rawArgs ?? {});
+  const { timeZone, weightUnit: unit, records: allRecords } = await loadCachedHistory(uid, warmAuth);
+  const filterNorm = nameFilter?.trim().toLowerCase();
+  const filtered = filterNorm
+    ? allRecords.filter(record => record.name.toLowerCase().includes(filterNorm))
+    : allRecords;
+  const records = filtered.slice(0, limit);
 
   return {
     weightUnit: unit,
     timeZone,
+    workoutsScanned: allRecords.length,
     count: records.length,
     workouts: records.map(record => ({
       id: record.id,
@@ -272,14 +392,13 @@ async function getRecentWorkoutsTool(uid: string, rawArgs: unknown) {
 
 const progressionInput = z.object({
   exerciseName: z.string().min(1).max(150),
-  limit: z.number().int().min(1).max(100).optional(),
+  limit: z.number().int().min(1).max(30).optional(),
 });
 
-async function getExerciseProgressionTool(uid: string, rawArgs: unknown) {
-  const { exerciseName, limit = 50 } = progressionInput.parse(rawArgs ?? {});
-  const [settings, records] = await Promise.all([loadSettings(uid), loadHistory(uid, limit)]);
-  const timeZone = settings.timeZone || 'Asia/Kolkata';
-  const unit = settings.weightUnit === 'lb' ? 'lb' : 'kg';
+async function getExerciseProgressionTool(uid: string, rawArgs: unknown, warmAuth: boolean) {
+  const { exerciseName, limit = 20 } = progressionInput.parse(rawArgs ?? {});
+  const { timeZone, weightUnit: unit, records: cachedRecords } = await loadCachedHistory(uid, warmAuth);
+  const records = cachedRecords.slice(0, limit);
   const queryNorm = normalizeName(exerciseName);
 
   const sessions: Array<{
@@ -365,38 +484,49 @@ async function getExerciseProgressionTool(uid: string, rawArgs: unknown) {
 const personalBestsInput = z.object({
   splitId: z.string().min(1).max(200).optional(),
   todayOnly: z.boolean().optional(),
-  historyLimit: z.number().int().min(1).max(100).optional(),
+  historyLimit: z.number().int().min(1).max(30).optional(),
 });
 
-async function getPersonalBestsTool(uid: string, rawArgs: unknown) {
-  const { splitId, todayOnly = false, historyLimit = 50 } = personalBestsInput.parse(rawArgs ?? {});
-  const [settings, records, splitDocs] = await Promise.all([
-    loadSettings(uid),
-    loadHistory(uid, historyLimit),
-    splitId || todayOnly ? loadSplitDocs(uid) : Promise.resolve([]),
-  ]);
-  const timeZone = settings.timeZone || 'Asia/Kolkata';
-  const unit = settings.weightUnit === 'lb' ? 'lb' : 'kg';
+async function getPersonalBestsTool(uid: string, rawArgs: unknown, warmAuth: boolean) {
+  const { splitId, todayOnly = false, historyLimit = 20 } = personalBestsInput.parse(rawArgs ?? {});
+  const historyPayload = await loadCachedHistory(uid, warmAuth);
+  const records = historyPayload.records.slice(0, historyLimit);
+  const timeZone = historyPayload.timeZone;
+  const unit = historyPayload.weightUnit;
   const bests = computePersonalBests(records);
 
   if (splitId || todayOnly) {
-    const splits = splitSessions(splitDocs) as Session[];
     let targetSplit: Session | undefined;
-    if (splitId) {
-      targetSplit = splits.find(item => item.id === splitId || item.name.toLowerCase() === splitId.toLowerCase());
-      if (!targetSplit) throw new ServerError(404, `Split not found: ${splitId}`);
-    } else {
-      const weeklyPlan = normalizeWeeklyPlan(settings.weeklyPlan);
-      const restDays = (settings.restDays ?? {}) as RestDays;
-      const overrides = (settings.scheduleOverrides ?? {}) as ScheduleOverrides;
-      const todayKey = restDayKey(Date.now(), timeZone);
-      const scheduledId = effectiveSessionIdForDayKey(todayKey, weeklyPlan, restDays, overrides);
-      targetSplit = scheduledId ? splits.find(item => item.id === scheduledId) : undefined;
+    if (todayOnly && !splitId) {
+      const today = await getTodayWorkoutTool(uid);
+      if (!today.split) return { splitName: null, note: 'Rest day or no split scheduled today.', personalBests: [] };
+      return {
+        splitId: today.split.id,
+        splitName: today.split.name,
+        weightUnit: unit,
+        workoutsScanned: records.length,
+        personalBests: today.split.moves.map(move => {
+          const best = bests.get(move.name.trim().toLowerCase());
+          return {
+            exerciseName: move.name,
+            best: best
+              ? {
+                  weightKg: best.weight,
+                  weightDisplay: displayWeightNumber(best.weight, unit),
+                  reps: best.reps,
+                  sets: best.sets,
+                  date: restDayKey(best.startedAt, timeZone),
+                }
+              : null,
+          };
+        }),
+      };
     }
 
-    if (!targetSplit) {
-      return { splitName: null, note: 'Rest day or no split scheduled today.', personalBests: [] };
-    }
+    const splitDocs = await loadSplitDocs(uid);
+    const splits = splitSessions(splitDocs) as Session[];
+    targetSplit = splits.find(item => item.id === splitId || item.name.toLowerCase() === splitId!.toLowerCase());
+    if (!targetSplit) throw new ServerError(404, `Split not found: ${splitId}`);
 
     return {
       splitId: targetSplit.id,
@@ -722,6 +852,12 @@ async function setTodayRestDayTool(uid: string, rawArgs: unknown) {
 
 export const MCP_TOOLS = [
   {
+    name: 'get_today_workout',
+    description: 'Fastest way to check today’s scheduled workout (including rest days, swaps, or today-only edits) along with all of its exercises and target weights/reps.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+  },
+  {
     name: 'get_training_summary',
     description: 'Get the user’s Repday training overview: goal, weight unit, today’s and tomorrow’s scheduled workouts, weekly split schedule, and all-time/weekly/monthly lifting totals.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
@@ -735,10 +871,13 @@ export const MCP_TOOLS = [
   },
   {
     name: 'get_recent_workouts',
-    description: 'Fetch recently completed workout sessions with dates, duration, volume, and per-set logs.',
+    description: 'Fetch recently completed workout sessions with dates, duration, volume, and per-set logs. Supports optional nameFilter (e.g. "Pull") to match specific splits.',
     inputSchema: {
       type: 'object',
-      properties: { limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum number of recent workouts to return (default 10).' } },
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 30, description: 'Maximum number of matching recent workouts to return (default 7, max 30).' },
+        nameFilter: { type: 'string', description: 'Optional case-insensitive substring to filter by workout name (e.g. "Pull", "Push A", "Legs").' },
+      },
       additionalProperties: false,
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
@@ -751,7 +890,7 @@ export const MCP_TOOLS = [
       required: ['exerciseName'],
       properties: {
         exerciseName: { type: 'string', description: 'Exercise name or partial match (e.g. "Bench Press", "Lat Pulldown").' },
-        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Number of recent workouts to scan (default 50).' },
+        limit: { type: 'integer', minimum: 1, maximum: 30, description: 'Number of recent workouts to scan (default 20, max 30).' },
       },
       additionalProperties: false,
     },
@@ -765,7 +904,7 @@ export const MCP_TOOLS = [
       properties: {
         splitId: { type: 'string', description: 'Optional split ID or split name to filter personal bests to its exercises.' },
         todayOnly: { type: 'boolean', description: 'If true, return personal bests only for today’s scheduled split.' },
-        historyLimit: { type: 'integer', minimum: 1, maximum: 100, description: 'Number of recent workouts to scan (default 50).' },
+        historyLimit: { type: 'integer', minimum: 1, maximum: 30, description: 'Number of recent workouts to scan (default 20, max 30).' },
       },
       additionalProperties: false,
     },
@@ -918,13 +1057,14 @@ export const MCP_RESOURCES = [
   },
 ] as const;
 
-async function runTool(uid: string, name: string, args: unknown) {
+async function runTool(uid: string, name: string, args: unknown, warmAuth: boolean) {
   switch (name) {
+    case 'get_today_workout': return getTodayWorkoutTool(uid);
     case 'get_training_summary': return getTrainingSummary(uid);
     case 'list_splits': return listSplitsTool(uid);
-    case 'get_recent_workouts': return getRecentWorkoutsTool(uid, args);
-    case 'get_exercise_progression': return getExerciseProgressionTool(uid, args);
-    case 'get_personal_bests': return getPersonalBestsTool(uid, args);
+    case 'get_recent_workouts': return getRecentWorkoutsTool(uid, args, warmAuth);
+    case 'get_exercise_progression': return getExerciseProgressionTool(uid, args, warmAuth);
+    case 'get_personal_bests': return getPersonalBestsTool(uid, args, warmAuth);
     case 'search_exercises': return searchExercisesTool(args);
     case 'upsert_split': return upsertSplitTool(uid, args);
     case 'update_split_targets': return updateSplitTargetsTool(uid, args);
@@ -935,8 +1075,9 @@ async function runTool(uid: string, name: string, args: unknown) {
   }
 }
 
-export async function handleMcpRpc(uid: string, rpc: JsonRpcRequest): Promise<JsonRpcResponse | null> {
+export async function handleMcpRpc(uid: string, rpc: JsonRpcRequest, options: { warmAuth?: boolean } = {}): Promise<JsonRpcResponse | null> {
   const id = rpc.id ?? null;
+  const warmAuth = options.warmAuth ?? false;
   if (rpc.jsonrpc !== '2.0' || typeof rpc.method !== 'string') {
     return { jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request.' } };
   }
@@ -963,7 +1104,7 @@ export async function handleMcpRpc(uid: string, rpc: JsonRpcRequest): Promise<Js
               tools: { listChanged: false },
               resources: { listChanged: false },
             },
-            instructions: 'Repday workout tracker MCP server. All stored weights are in kilograms (kg); check the user’s weightUnit when presenting values. Use list_splits or get_training_summary before editing splits or schedules.',
+            instructions: 'Repday workout tracker MCP server. All stored weights are in kilograms (kg); check the user’s weightUnit when presenting values. Prefer get_today_workout for today’s split and exercises (only 2 reads) over list_splits, and use nameFilter on get_recent_workouts when filtering by split name.',
           },
         };
       }
@@ -977,7 +1118,7 @@ export async function handleMcpRpc(uid: string, rpc: JsonRpcRequest): Promise<Js
           return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Missing tool name.' } };
         }
         try {
-          const data = await runTool(uid, toolName, rpc.params?.arguments ?? {});
+          const data = await runTool(uid, toolName, rpc.params?.arguments ?? {}, warmAuth);
           return {
             jsonrpc: '2.0',
             id,
