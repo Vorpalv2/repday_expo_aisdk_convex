@@ -45,6 +45,7 @@ function publicKeyBytes(key: string) {
 }
 async function registerWorker() {
   const registration = await navigator.serviceWorker.register('/sw.js', { scope: '/', updateViaCache: 'none' });
+  registration.update().catch(() => {});
   if (registration.active) return registration;
   return Promise.race([navigator.serviceWorker.ready, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Rest alerts could not start. Reload and retry.')), 10000))]);
 }
@@ -65,6 +66,7 @@ async function workerState(registration: ServiceWorkerRegistration, deadline: nu
 export function useRestPush({ uid, deadline }: RestPushOptions): RestPushController {
   const [enabled, setEnabled] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
   const [status, setStatus] = useState('Enable a notification when your rest ends.');
   const [config, setConfig] = useState<{ configured: boolean; publicKey: string | null } | null>(null);
   const registrationRef = useRef<ServiceWorkerRegistration | null>(null);
@@ -187,5 +189,23 @@ export function useRestPush({ uid, deadline }: RestPushOptions): RestPushControl
     finally { setBusy(false); }
   }, [uid, busy, config, enabled]);
 
-  return { enabled, busy, status, toggle };
+  const sendTest = useCallback(async () => {
+    if (!uid || !enabled || busy || testing) return;
+    setTesting(true);
+    setStatus('Sending test notification…');
+    try {
+      const user = auth?.currentUser;
+      if (!user || user.uid !== uid) throw new Error('Sign in again to test rest alerts.');
+      const token = await user.getIdToken(); tokenRef.current = token;
+      const registration = await registerWorker(); registrationRef.current = registration;
+      await api('/api/push/test', token, { deviceId: deviceId() });
+      setStatus('Test alert sent — you should see a notification in a few seconds.');
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Could not send test alert.');
+    } finally {
+      setTesting(false);
+    }
+  }, [uid, enabled, busy, testing]);
+
+  return { enabled, busy, testing, status, toggle, sendTest };
 }

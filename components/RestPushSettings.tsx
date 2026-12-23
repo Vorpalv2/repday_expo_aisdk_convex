@@ -10,11 +10,21 @@ export function RestPushSettings({ controller, ink, muted, surface, compact = fa
   return <View style={{ width: '100%', paddingHorizontal: compact ? 20 : 0, paddingVertical: compact ? 4 : 14, gap: 5 }}>
     <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
       <Text style={{ fontSize: compact ? 13 : 16, fontWeight: '700', color: ink }}>Rest notifications</Text>
-      <Pressable accessibilityRole="button" accessibilityLabel={controller.enabled ? 'Turn off rest alerts' : 'Enable rest alerts'}
-        accessibilityState={{ disabled: controller.busy }} disabled={controller.busy} onPress={() => void controller.toggle()}
-        style={{ minHeight: 36, paddingHorizontal: 14, borderRadius: 18, backgroundColor: controller.enabled ? surface : '#3478f6', alignItems: 'center', justifyContent: 'center', opacity: controller.busy ? 0.6 : 1 }}>
-        <Text style={{ fontSize: 13, fontWeight: '700', color: controller.enabled ? ink : '#fff' }}>{controller.busy ? 'Connecting…' : controller.enabled ? 'Turn off' : 'Enable'}</Text>
-      </Pressable>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+        {controller.enabled && (
+          <Pressable accessibilityRole="button" accessibilityLabel="Send test rest alert"
+            accessibilityState={{ disabled: controller.busy || controller.testing }} disabled={controller.busy || controller.testing}
+            onPress={() => void controller.sendTest()}
+            style={{ minHeight: 36, paddingHorizontal: 12, borderRadius: 18, backgroundColor: '#3478f6', alignItems: 'center', justifyContent: 'center', opacity: controller.busy || controller.testing ? 0.6 : 1 }}>
+            <Text style={{ fontSize: 13, fontWeight: '700', color: '#fff' }}>{controller.testing ? 'Sending…' : 'Test'}</Text>
+          </Pressable>
+        )}
+        <Pressable accessibilityRole="button" accessibilityLabel={controller.enabled ? 'Turn off rest alerts' : 'Enable rest alerts'}
+          accessibilityState={{ disabled: controller.busy || controller.testing }} disabled={controller.busy || controller.testing} onPress={() => void controller.toggle()}
+          style={{ minHeight: 36, paddingHorizontal: 14, borderRadius: 18, backgroundColor: controller.enabled ? surface : '#3478f6', alignItems: 'center', justifyContent: 'center', opacity: controller.busy || controller.testing ? 0.6 : 1 }}>
+          <Text style={{ fontSize: 13, fontWeight: '700', color: controller.enabled ? ink : '#fff' }}>{controller.busy ? 'Connecting…' : controller.enabled ? 'Turn off' : 'Enable'}</Text>
+        </Pressable>
+      </View>
     </View>
     <Text accessibilityLiveRegion="polite" style={{ fontSize: 12, lineHeight: 17, color: muted }}>{controller.status}</Text>
   </View>;
@@ -39,11 +49,21 @@ export function RestPushBell({ controller, ink, muted, surface }: {
     {open && <View style={{ position: 'absolute', top: 48, right: 0, width: 260, padding: 14, borderRadius: 18, backgroundColor: surface, borderWidth: 1, borderColor: muted, zIndex: 100, boxShadow: '0 6px 22px rgba(0,0,0,0.14)' }}>
       <Text style={{ color: ink, fontSize: 14, fontWeight: '700', marginBottom: 6 }}>Rest notifications</Text>
       <Text accessibilityLiveRegion="polite" style={{ color: muted, fontSize: 12, lineHeight: 17 }}>{controller.status}</Text>
-      <Pressable accessibilityRole="button" accessibilityLabel={controller.enabled ? 'Turn off rest alerts' : 'Enable rest alerts'}
-        disabled={controller.busy} accessibilityState={{ disabled: controller.busy }} onPress={() => void controller.toggle()}
-        style={{ marginTop: 12, minHeight: 38, borderRadius: 19, alignItems: 'center', justifyContent: 'center', backgroundColor: '#3478f6', opacity: controller.busy ? 0.6 : 1 }}>
-        <Text style={{ color: '#fff', fontSize: 13, fontWeight: '700' }}>{controller.busy ? 'Connecting…' : controller.enabled ? 'Turn off' : 'Enable alerts'}</Text>
-      </Pressable>
+      <View style={{ flexDirection: 'row', gap: 8, marginTop: 12 }}>
+        {controller.enabled && (
+          <Pressable accessibilityRole="button" accessibilityLabel="Send test rest alert"
+            disabled={controller.busy || controller.testing} accessibilityState={{ disabled: controller.busy || controller.testing }}
+            onPress={() => void controller.sendTest()}
+            style={{ flex: 1, minHeight: 38, borderRadius: 19, alignItems: 'center', justifyContent: 'center', backgroundColor: '#3478f6', opacity: controller.busy || controller.testing ? 0.6 : 1 }}>
+            <Text style={{ color: '#fff', fontSize: 13, fontWeight: '700' }}>{controller.testing ? 'Sending…' : 'Test'}</Text>
+          </Pressable>
+        )}
+        <Pressable accessibilityRole="button" accessibilityLabel={controller.enabled ? 'Turn off rest alerts' : 'Enable rest alerts'}
+          disabled={controller.busy || controller.testing} accessibilityState={{ disabled: controller.busy || controller.testing }} onPress={() => void controller.toggle()}
+          style={{ flex: 1, minHeight: 38, borderRadius: 19, alignItems: 'center', justifyContent: 'center', backgroundColor: controller.enabled ? 'rgba(128,128,128,0.18)' : '#3478f6', opacity: controller.busy || controller.testing ? 0.6 : 1 }}>
+          <Text style={{ color: controller.enabled ? ink : '#fff', fontSize: 13, fontWeight: '700' }}>{controller.busy ? 'Connecting…' : controller.enabled ? 'Turn off' : 'Enable alerts'}</Text>
+        </Pressable>
+      </View>
     </View>}
   </View>;
 }

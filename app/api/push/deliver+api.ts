@@ -11,7 +11,7 @@ export async function POST(request: Request) {
   const key = deviceKey(delivery.uid, delivery.deviceId);
   try {
     const stored = await redis.eval(CLAIM_TIMER, [key], [delivery.timerId, Date.now()]) as string | null;
-    if (stored === 'busy') return new Response('Delivery in progress', { status: 503 });
+    if (stored === 'busy' || stored === 'early') return new Response(stored === 'early' ? 'Delivery early' : 'Delivery in progress', { status: 503 });
     if (!stored) return new Response('Skipped', { status: 200 });
     try {
       const subscription = subscriptionSchema.parse(JSON.parse(stored));
@@ -22,10 +22,14 @@ export async function POST(request: Request) {
         await redis.eval(REMOVE_EXPIRED_SUBSCRIPTION, [key], [stored]);
         return new Response('Subscription expired');
       }
-      if (!response.ok) throw new Error('Push service rejected delivery.');
+      if (!response.ok) {
+        console.error('[rest-push] deliver rejected', response.status);
+        throw new Error(`Push service rejected delivery (${response.status}).`);
+      }
       await redis.eval(FINISH_TIMER, [key], [delivery.timerId, 'done']);
       return new Response('Sent');
-    } catch {
+    } catch (error) {
+      console.error('[rest-push] deliver error', error instanceof Error ? error.message : 'unknown');
       await redis.eval(FINISH_TIMER, [key], [delivery.timerId, 'retry']);
       return new Response('Delivery failed', { status: 503 });
     }

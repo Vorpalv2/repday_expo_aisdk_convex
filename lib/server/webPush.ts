@@ -53,12 +53,14 @@ redis.call('HDEL', KEYS[1], 'delivered', 'lease')
 redis.call('EXPIRE', KEYS[1], ARGV[4])
 return 1`;
 // Fence duplicate queue deliveries; the lease allows transient failures to retry.
+// Allow up to 5s of early delivery/clock skew; genuinely early deliveries ask QStash to retry.
 export const CLAIM_TIMER = `
 if redis.call('HGET', KEYS[1], 'timerId') ~= ARGV[1] then return nil end
 if redis.call('HGET', KEYS[1], 'delivered') == ARGV[1] then return nil end
 local deadline = tonumber(redis.call('HGET', KEYS[1], 'deadline') or '0')
 local now = tonumber(ARGV[2])
-if deadline > now or deadline < now - 60000 then return nil end
+if deadline > now + 5000 then return 'early' end
+if deadline < now - 60000 then return nil end
 if tonumber(redis.call('HGET', KEYS[1], 'lease') or '0') > now then return 'busy' end
 redis.call('HSET', KEYS[1], 'lease', now + 15000)
 return redis.call('HGET', KEYS[1], 'subscription')`;
@@ -144,7 +146,10 @@ export async function readPushBody(request: Request) {
 export async function enqueueRestAlert(delivery: Delivery) {
   const config = pushConfig();
   if (!config) throw new Error('Push is not configured.');
-  const queue = new Client({ token: process.env.QSTASH_TOKEN! });
+  const queue = new Client({
+    token: process.env.QSTASH_TOKEN!,
+    ...(process.env.QSTASH_URL ? { baseUrl: process.env.QSTASH_URL } : {}),
+  });
   await queue.publishJSON({
     url: `${config.origin}/api/push/deliver`, body: delivery,
     notBefore: Math.ceil(delivery.deadline / 1000), retries: 2,
@@ -170,5 +175,20 @@ export async function sendRestPush(subscription: z.infer<typeof subscriptionSche
     options: { ttl: ALERT_TTL_SECONDS, urgency: 'high', topic: 'repday-rest' },
   }, subscription, { subject: config.subject, publicKey: config.publicKey, privateKey: config.privateKey });
   // Endpoints are allowlisted above; never follow redirects into an arbitrary network.
+  return fetch(subscription.endpoint, { ...payload, redirect: 'error', signal: AbortSignal.timeout(8000) });
+}
+
+export async function sendTestPush(subscription: z.infer<typeof subscriptionSchema>) {
+  const config = pushConfig();
+  if (!config) throw new Error('Push is not configured.');
+  const payload = await buildPushPayload({
+    data: JSON.stringify({
+      type: 'rest-test',
+      title: 'Rest alerts working',
+      body: 'You’ll get a notification here when your rest timer ends.',
+      url: '/',
+    }),
+    options: { ttl: ALERT_TTL_SECONDS, urgency: 'high', topic: 'repday-rest-test' },
+  }, subscription, { subject: config.subject, publicKey: config.publicKey, privateKey: config.privateKey });
   return fetch(subscription.endpoint, { ...payload, redirect: 'error', signal: AbortSignal.timeout(8000) });
 }

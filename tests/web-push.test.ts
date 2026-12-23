@@ -162,5 +162,7 @@ test('service worker suppresses stale/cancelled/duplicate pushes and opens the a
   await dispatch('push', { ...payload, timerId: randomUUID() }); assert.equal(shown.length, 1);
   await dispatch('message', { type: 'REST_TIMER_STATE', enabled: true, deadline: Date.now() - 61000 });
   await dispatch('push', { ...payload, timerId: randomUUID(), deadline: Date.now() - 61000 }); assert.equal(shown.length, 1);
+  await dispatch('push', { type: 'rest-test', title: 'Rest alerts working', body: 'Test body' });
+  assert.equal(shown.length, 2);
   await dispatch('notificationclick', {}); assert.equal(focused, true);
 });

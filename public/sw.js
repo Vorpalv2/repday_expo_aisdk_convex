@@ -34,9 +34,19 @@ self.addEventListener('push', event => {
   event.waitUntil(serial(async () => {
     let payload;
     try { payload = event.data?.json(); } catch { return; }
+    if (payload?.type === 'rest-test') {
+      await self.registration.showNotification(payload.title || 'Rest alerts working', {
+        body: payload.body || 'You’ll get a notification here when your rest timer ends.',
+        icon: '/icons/repday-192.png',
+        badge: '/icons/repday-192.png',
+        tag: 'repday-rest-test',
+        data: { url: '/' },
+      });
+      return;
+    }
     if (payload?.type !== 'rest-complete' || typeof payload.timerId !== 'string' || !Number.isFinite(payload.deadline)) return;
     const now = Date.now();
-    if (payload.deadline > now + 2000 || payload.deadline < now - 60000) return;
+    if (payload.deadline > now + 5000 || payload.deadline < now - 60000) return;
     const state = await readState();
     if (!state.enabled || state.deadline !== payload.deadline || state.lastTimerId === payload.timerId) return;
     await self.registration.showNotification('Rest complete', {
