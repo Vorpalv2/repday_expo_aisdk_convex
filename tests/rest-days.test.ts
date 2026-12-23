@@ -88,3 +88,19 @@ test('repair only automatic entries before tracking and clamp an old cursor',asy
   const next=fillAutomaticRestDays({...result,today:'2026-10-17',trackingStartDate:'2026-10-16',completedDates:new Set<string>(),activeDate:null});
   assert.equal(next.restDays['2026-10-16'],'auto');
 });
+
+test('partial weekly history on a fresh device preserves earlier automatic rest days when trackingStartDate is account start', async () => {
+  const { fillAutomaticRestDays } = await import('../lib/restDays');
+  // Monday (2026-12-21) was auto-rest; fresh browser only loaded Tue (22) & Wed (23).
+  const existing = { '2026-12-21': 'auto' as const };
+  const result = fillAutomaticRestDays({
+    today: '2026-12-23',
+    nextDate: '2026-12-23',
+    trackingStartDate: '2026-01-15',
+    restDays: existing,
+    completedDates: new Set(['2026-12-22', '2026-12-23']),
+    activeDate: null,
+  });
+  assert.equal(result.restDays, existing);
+  assert.equal(result.restDays['2026-12-21'], 'auto');
+});
