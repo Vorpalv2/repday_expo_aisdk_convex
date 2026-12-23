@@ -14,7 +14,7 @@ async function fixture(mode:'test'|'live'='test'){
  const records=new Map<string,any>(),cache=new Map<string,any>(),versions=new Map<string,string>();
  let calls=0,revision=0,providerStatus='created',paid=false;
  const now=Date.now(),end=Math.floor(now/1000)+86400;
- let retry:any=null;let cancellations=0;
+ let retry:any=null;let cancellations=0;let createdBody:any=null;let planAmount=7500;let invoiceAmount=7500;let providerOfferId:string|null=null;
  let beforeCommit:(()=>void)|undefined;
  const fetch=async(input:string,options:any={})=>{
   if(++calls>10)throw new Error('Too many subrequests by single Worker invocation.');
@@ -46,14 +46,14 @@ async function fixture(mode:'test'|'live'='test'){
    return records.has(key)?Response.json({name:key,fields:records.get(key),updateTime:versions.get(key)}):Response.json({error:{status:'NOT_FOUND'}},{status:404});
   }
   if(url.hostname==='api.razorpay.com'){
-   if(url.pathname.includes('/plans/'))return Response.json({period:'monthly',interval:1,item:{amount:7500,currency:'INR'}});
-   if(url.pathname==='/v1/subscriptions'&&options.method==='POST')return Response.json({id:'sub_fixture',plan_id:'plan_fixture',status:'created',notes:{firebase_uid:'owner'}});
+   if(url.pathname.includes('/plans/'))return Response.json({period:'monthly',interval:1,item:{amount:planAmount,currency:'INR'}});
+   if(url.pathname==='/v1/subscriptions'&&options.method==='POST'){createdBody=body;providerOfferId=body.offer_id||null;return Response.json({id:'sub_fixture',plan_id:body.plan_id||'plan_fixture',offer_id:providerOfferId,status:'created',notes:{firebase_uid:'owner'}});}
    if(retry&&url.pathname.includes('/tokens/')){const tokenId=url.pathname.split('/').at(-1)!;return Response.json({id:tokenId,method:'upi',recurring:retry.tokens?.find((token:any)=>token.id===tokenId)?.recurring??false,recurring_details:{status:retry.tokens?.find((token:any)=>token.id===tokenId)?.status||retry.tokenStatus}});}
    if(retry&&url.pathname.endsWith('/payments'))return Response.json({items:retry.noAttempt==='payments'?[]:(retry.tokens||[{id:'token_fixture'}]).map((token:any,index:number)=>({id:`pay_fixture${index}`,order_id:'order_fixture',customer_id:'cust_fixture',token_id:token.id,status:retry.paymentStatus,method:'upi'}))});
-   if(retry&&url.pathname.endsWith('/invoices'))return Response.json({items:retry.noAttempt==='invoice'?[]:[{subscription_id:'sub_fixture',status:'issued',amount_paid:0,amount_due:7500,order_id:'order_fixture'}]});
+   if(retry&&url.pathname.endsWith('/invoices'))return Response.json({items:retry.noAttempt==='invoice'?[]:[{subscription_id:'sub_fixture',status:'issued',amount_paid:0,amount_due:invoiceAmount,order_id:'order_fixture'}]});
    if(url.pathname.endsWith('/cancel')){cancellations++;if(!body.cancel_at_cycle_end)providerStatus='cancelled';}
-   if(url.pathname.endsWith('/invoices'))return Response.json({items:paid?[{subscription_id:'sub_fixture',status:'paid',currency:'INR',amount_paid:7500,amount_due:0,billing_end:end}]:[]});
-   return Response.json({id:'sub_fixture',plan_id:'plan_fixture',status:providerStatus,paid_count:paid?1:0,...(retry?{auth_attempts:0,customer_id:'cust_fixture',current_start:null,current_end:null}:{}),notes:{firebase_uid:'owner'}});
+   if(url.pathname.endsWith('/invoices'))return Response.json({items:paid?[{subscription_id:'sub_fixture',status:'paid',currency:'INR',amount_paid:invoiceAmount,amount_due:0,billing_end:end}]:[]});
+   return Response.json({id:'sub_fixture',plan_id:'plan_fixture',offer_id:providerOfferId,status:providerStatus,paid_count:paid?1:0,...(retry?{auth_attempts:0,customer_id:'cust_fixture',current_start:null,current_end:null}:{}),notes:{firebase_uid:'owner'}});
   }
   throw new Error(`Unexpected fixture request: ${url.hostname}`);
  };
@@ -65,7 +65,7 @@ async function fixture(mode:'test'|'live'='test'){
   async del(key:string){return this.command(['DEL',key]);}
   async scan(_cursor:string|number,_options:any){return ['0',[]] as [string,string[]];}
  }
- const env={EXPO_PUBLIC_FIREBASE_PROJECT_ID:'fixture',EXPO_PUBLIC_FIREBASE_API_KEY:'fixture',FIREBASE_ADMIN_SERVICE_ACCOUNT:JSON.stringify({project_id:'fixture',client_email:'test@example.test',private_key:pem}),UPSTASH_REDIS_REST_URL:'https://redis.fixture',UPSTASH_REDIS_REST_TOKEN:'fixture',RAZORPAY_MODE:mode,RAZORPAY_KEY_ID:`rzp_${mode}_fixture`,RAZORPAY_KEY_SECRET:'secret',RAZORPAY_PLAN_ID:'plan_fixture',RAZORPAY_PLAN_AMOUNT_PAISE:'7500',RAZORPAY_WEBHOOK_SECRET:'secret',BILLING_ENABLED:'true'};
+ const env:Record<string,string>={EXPO_PUBLIC_FIREBASE_PROJECT_ID:'fixture',EXPO_PUBLIC_FIREBASE_API_KEY:'fixture',FIREBASE_ADMIN_SERVICE_ACCOUNT:JSON.stringify({project_id:'fixture',client_email:'test@example.test',private_key:pem}),UPSTASH_REDIS_REST_URL:'https://redis.fixture',UPSTASH_REDIS_REST_TOKEN:'fixture',RAZORPAY_MODE:mode,RAZORPAY_KEY_ID:`rzp_${mode}_fixture`,RAZORPAY_KEY_SECRET:'secret',RAZORPAY_PLAN_ID:'plan_fixture',RAZORPAY_PLAN_AMOUNT_PAISE:'7500',RAZORPAY_WEBHOOK_SECRET:'secret',BILLING_ENABLED:'true'};
  const modules=new Map<string,any>();
  function load(path:string):any{
   if(modules.has(path))return modules.get(path);
@@ -80,7 +80,7 @@ async function fixture(mode:'test'|'live'='test'){
  const admin=load('lib/server/firebaseAdmin');
  const seed=(value:any)=>{records.set('billingAccounts/owner',admin.encodeFields(value));versions.set('billingAccounts/owner','2026-10-17T00:00:00.000000Z');records.set('billingSubscriptions/sub_fixture',admin.encodeFields({uid:'owner'}));versions.set('billingSubscriptions/sub_fixture','2026-10-17T00:00:00.000000Z');};
  const request=(body?:any)=>new Request('https://app.fixture/api/billing',{method:body?'POST':'GET',headers:{Authorization:'Bearer fixture','Content-Type':'application/json'},...(body?{body:JSON.stringify(body)}:{})});
- return {retry:(tokenStatus='rejected',paymentStatus='failed',noAttempt?:'invoice'|'payments')=>{retry={tokenStatus,paymentStatus,noAttempt};},mixedRetry:(middle='initiated',recurring=false)=>{retry={paymentStatus:'failed',tokens:[{id:'token_first',status:'rejected'},{id:'token_middle',status:middle,recurring},{id:'token_last',status:'rejected'}]};},cancellations:()=>cancellations,resetCalls:()=>{calls=0;},load,request,calls:()=>calls,seed,records,admin,end,env,setPaid:()=>{paid=true;providerStatus='active';},setTerminal:()=>{providerStatus='cancelled';},conflict:()=>{beforeCommit=()=>versions.set('billingAccounts/owner','concurrent-change');}};
+ return {retry:(tokenStatus='rejected',paymentStatus='failed',noAttempt?:'invoice'|'payments')=>{retry={tokenStatus,paymentStatus,noAttempt};},mixedRetry:(middle='initiated',recurring=false)=>{retry={paymentStatus:'failed',tokens:[{id:'token_first',status:'rejected'},{id:'token_middle',status:middle,recurring},{id:'token_last',status:'rejected'}]};},cancellations:()=>cancellations,createdBody:()=>createdBody,setIntro:(offerId='offer_intro3m',amount=9900,introAmount=2900,cycles=3)=>{planAmount=amount;invoiceAmount=introAmount;env.RAZORPAY_PLAN_AMOUNT_PAISE=String(amount);env.RAZORPAY_INTRO_OFFER_ID=offerId;env.RAZORPAY_INTRO_AMOUNT_PAISE=String(introAmount);env.RAZORPAY_INTRO_CYCLES=String(cycles);},setInvoiceAmount:(amount:number)=>{invoiceAmount=amount;},resetCalls:()=>{calls=0;},load,request,calls:()=>calls,seed,records,admin,end,env,setPaid:()=>{paid=true;providerStatus='active';},setTerminal:()=>{providerStatus='cancelled';},conflict:()=>{beforeCommit=()=>versions.set('billingAccounts/owner','concurrent-change');}};
 }
 test('cold new-account checkout stays within the hosted 10-call budget',async()=>{
  const f=await fixture();const r=await f.load('app/api/billing/subscribe+api').POST(f.request({}));assert.equal(r.status,200,JSON.stringify(await r.clone().json()));assert.equal((await r.json()).subscriptionId,'sub_fixture');assert.equal(f.calls(),9);
@@ -214,4 +214,41 @@ for(const [middle,recurring] of [['confirmed',false],['initiated',true]] as cons
 for(const payment of ['created','authorized','captured'])test(`pending or successful ${payment} payment never starts checkout retirement`,async()=>{
  const f=await fixture('live');f.seed({mode:'live',subscriptionId:'sub_fixture',status:'created'});f.retry('initiated',payment);
  const prepared=await retryStep(f,'prepare');assert.equal(prepared.status,409);assert.equal(f.cancellations(),0);
+});
+test('first-time subscriber gets the ₹29/3-month intro offer within the 10-call budget and unlocks Plus on ₹29 invoice',async()=>{
+ const f=await fixture('live');f.setIntro('offer_intro3m',9900,2900,3);
+ const sub=await f.load('app/api/billing/subscribe+api').POST(f.request({}));
+ assert.equal(sub.status,200,JSON.stringify(await sub.clone().json()));
+ const checkout=await sub.json();
+ assert.equal(checkout.amountPaise,9900);assert.equal(checkout.introAmountPaise,2900);assert.equal(checkout.introCycles,3);
+ assert.equal(f.createdBody().offer_id,'offer_intro3m');
+ assert.equal(f.calls(),9);
+ f.resetCalls();f.setPaid();
+ const verifyBody={razorpay_subscription_id:'sub_fixture',razorpay_payment_id:'pay_fixture',razorpay_signature:createHmac('sha256','secret').update('pay_fixture|sub_fixture').digest('hex')};
+ const verified=await f.load('app/api/billing/verify+api').POST(f.request(verifyBody));
+ assert.equal(verified.status,200,JSON.stringify(await verified.clone().json()));
+ const status=await verified.json();
+ assert.equal(status.premium,true);assert.equal(status.amountPaise,9900);assert.equal(status.introAmountPaise,2900);assert.equal(status.introCycles,3);assert.equal(status.paidCount,1);assert.equal(status.introEligible,false);
+ assert.ok(f.calls()<=10);
+});
+test('returning expired subscriber is not eligible for the intro offer and is billed at ₹99/month',async()=>{
+ const f=await fixture('live');f.setIntro('offer_intro3m',9900,2900,3);f.setInvoiceAmount(9900);
+ f.seed({mode:'live',subscriptionId:'sub_fixture',status:'cancelled',paidUntil:Date.now()-1000,hasPaidSubscription:true,introOfferUsed:true});
+ f.setTerminal();
+ const statusRes=await f.load('app/api/billing+api').GET(f.request());
+ const status=await statusRes.json();
+ assert.equal(status.introEligible,false);assert.equal(status.introAmountPaise,null);assert.equal(status.amountPaise,9900);
+ f.resetCalls();
+ const sub=await f.load('app/api/billing/subscribe+api').POST(f.request({}));
+ assert.equal(sub.status,200,JSON.stringify(await sub.clone().json()));
+ const checkout=await sub.json();
+ assert.equal(checkout.introAmountPaise,null);assert.equal(checkout.introCycles,null);assert.equal(f.createdBody().offer_id,undefined);
+ assert.ok(f.calls()<=10);
+});
+test('sandbox payment history does not disqualify a user from the live intro offer',async()=>{
+ const f=await fixture('live');f.setIntro('offer_intro3m',9900,2900,3);
+ f.seed({mode:'test',subscriptionId:'sub_oldTest',status:'cancelled',paidUntil:Date.now()-1000,hasPaidSubscription:true,introOfferUsed:true});
+ const statusRes=await f.load('app/api/billing+api').GET(f.request());
+ const status=await statusRes.json();
+ assert.equal(status.introEligible,true);assert.equal(status.introAmountPaise,2900);assert.equal(status.introCycles,3);
 });

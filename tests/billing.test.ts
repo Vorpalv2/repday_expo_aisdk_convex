@@ -16,6 +16,17 @@ test('access requires a fully paid configured INR invoice for the correct subscr
  for(const patch of [{status:'issued'},{currency:'USD'},{amount_paid:0},{amount_due:1},{subscription_id:'sub_b'},{billing_end:null}])assert.equal(paidThrough([{...valid,...patch}],'sub_a'),0);
  assert.equal(paidThrough([{...valid,billing_end:100},valid],'sub_a'),2000000000000);
 });
+test('intro offer accepts up to three ₹29 cycles and requires ₹99 from cycle four onward',()=>{
+ const intro={amountPaise:2900,cycles:3};
+ const inv=(amount_paid:number,billing_end:number)=>({subscription_id:'sub_intro',status:'paid',currency:'INR',amount_paid,amount_due:0,billing_end});
+ assert.equal(paidThrough([inv(2900,100),inv(2900,200),inv(2900,300)],'sub_intro',9900,intro),300000);
+ // A fourth discounted ₹29 invoice cannot extend access past the 3 intro cycles.
+ assert.equal(paidThrough([inv(2900,100),inv(2900,200),inv(2900,300),inv(2900,400)],'sub_intro',9900,intro),300000);
+ // Cycle four at the standard ₹99 price extends access normally.
+ assert.equal(paidThrough([inv(2900,100),inv(2900,200),inv(2900,300),inv(9900,400)],'sub_intro',9900,intro),400000);
+ // Arbitrary underpaid invoices are still rejected.
+ assert.equal(paidThrough([inv(100,100)],'sub_intro',9900,intro),0);
+});
 test('free quota rejects a seventh split, permits edits and atomic replacement within six',()=>{
  const existing=['1','2','3','4','5','6'];
  assert.throws(()=>validateSplitQuota(existing,['7'],false,false,true),/6 splits/);

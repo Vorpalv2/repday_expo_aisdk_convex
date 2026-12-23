@@ -2,17 +2,33 @@ import { FREE_SPLIT_LIMIT, SANDBOX_AMOUNT_PAISE, type BillingStatus } from '../b
 import { adminCredential, readDocument, documentWrite, documentDelete, readVersionedDocument, conditionalDocumentWrite, commitWrites, listDocuments, ServerError } from './firebaseAdmin';
 import { invalidateBillingAccount, readBillingAccount } from './billingCache';
 
-type Subscription = { id:string; plan_id:string; status:string; notes?:{firebase_uid?:string}; has_scheduled_changes?:boolean; paid_count?:number };
+type Subscription = { id:string; plan_id:string; offer_id?:string|null; status:string; notes?:{firebase_uid?:string}; has_scheduled_changes?:boolean; paid_count?:number };
+export type IntroOfferConfig = { offerId:string; amountPaise:number; cycles:number };
 export const billingMode = () => process.env.RAZORPAY_MODE === 'live' ? 'live' as const : 'test' as const;
 export const accountMatchesBillingMode = (account:Record<string,any>|null) => account?.mode===billingMode() || (billingMode()==='test'&&!account?.mode);
 export function currentBillingAccount(account:Record<string,any>|null):Record<string,any>|null {
   if(!account||accountMatchesBillingMode(account))return account;
-  return {...account,subscriptionId:null,status:'free',paidUntil:null,cancellationScheduled:false,testAccessDurationSeconds:null,testAccessExpiresAt:null,planId:null,amountPaise:null};
+  return {...account,subscriptionId:null,status:'free',paidUntil:null,cancellationScheduled:false,testAccessDurationSeconds:null,testAccessExpiresAt:null,planId:null,amountPaise:null,offerId:null,introAmountPaise:null,introCycles:null,paidCount:0,hasPaidSubscription:false,introOfferUsed:false};
 }
 export function billingConfigured() { return ['test','live'].includes(process.env.RAZORPAY_MODE||'') && !!process.env.RAZORPAY_KEY_ID?.startsWith(`rzp_${billingMode()}_`) && !!process.env.RAZORPAY_KEY_SECRET && !!process.env.RAZORPAY_PLAN_ID && !!process.env.RAZORPAY_WEBHOOK_SECRET && !!adminCredential(); }
 export function billingAmountPaise() {
   const configured=Number(process.env.RAZORPAY_PLAN_AMOUNT_PAISE);
   return Number.isSafeInteger(configured)&&configured>0?configured:SANDBOX_AMOUNT_PAISE;
+}
+export function billingIntroOffer():IntroOfferConfig|null {
+  const offerId=process.env.RAZORPAY_INTRO_OFFER_ID?.trim()||'';
+  const amountPaise=Number(process.env.RAZORPAY_INTRO_AMOUNT_PAISE);
+  const cycles=Number(process.env.RAZORPAY_INTRO_CYCLES);
+  const regularAmount=billingAmountPaise();
+  if(!/^offer_[a-zA-Z0-9]+$/.test(offerId))return null;
+  if(!Number.isSafeInteger(amountPaise)||amountPaise<=0||amountPaise>=regularAmount)return null;
+  if(!Number.isSafeInteger(cycles)||cycles<=0||cycles>12)return null;
+  return {offerId,amountPaise,cycles};
+}
+export function isIntroOfferEligible(account:Record<string,any>|null):boolean {
+  const current=currentBillingAccount(account);
+  if(!current)return true;
+  return current.introOfferUsed!==true && current.hasPaidSubscription!==true && typeof current.paidUntil!=='number';
 }
 export const billingEnforced = () => process.env.BILLING_ENABLED === 'true';
 function requireConfig() { if (!billingConfigured()) throw new ServerError(503,'Billing is not configured.'); }
@@ -28,8 +44,14 @@ export async function verifySignature(body:string, signature:string, secret:stri
   const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(secret),{name:'HMAC',hash:'SHA-256'},false,['verify']);
   return crypto.subtle.verify('HMAC',key,bytes,new TextEncoder().encode(body));
 }
-export function paidThrough(invoices:any[],subscriptionId:string,amountPaise=billingAmountPaise()) {
-  return invoices.reduce((end,invoice)=>invoice.subscription_id===subscriptionId && invoice.status==='paid' && invoice.currency==='INR' && invoice.amount_paid===amountPaise && invoice.amount_due===0 && typeof invoice.billing_end==='number' && invoice.billing_end>0 ? Math.max(end,invoice.billing_end*1000):end,0);
+export function paidThrough(invoices:any[],subscriptionId:string,amountPaise=billingAmountPaise(),intro:{amountPaise:number;cycles:number}|null=null) {
+  const qualifying=invoices.filter(invoice=>invoice.subscription_id===subscriptionId && invoice.status==='paid' && invoice.currency==='INR' && invoice.amount_due===0 && typeof invoice.billing_end==='number' && invoice.billing_end>0).sort((a,b)=>a.billing_end-b.billing_end);
+  let introCount=0, latestEnd=0;
+  for(const invoice of qualifying){
+    if(invoice.amount_paid===amountPaise)latestEnd=Math.max(latestEnd,invoice.billing_end*1000);
+    else if(intro&&intro.amountPaise>0&&intro.cycles>0&&invoice.amount_paid===intro.amountPaise&&introCount<intro.cycles){introCount+=1;latestEnd=Math.max(latestEnd,invoice.billing_end*1000);}
+  }
+  return latestEnd;
 }
 // Only the trusted server or Firebase Console can set this field. Firestore
 // rules deny client writes to billingAccounts, including owner writes.
@@ -42,7 +64,14 @@ export function billingStatusFromAccount(saved:Record<string,any>|null):BillingS
   const paidUntil=typeof saved?.paidUntil==='number'?saved.paidUntil:null;
   const manuallyGranted=saved?.manualPlusAccess===true;
   const premium=hasPlusAccess(saved);
-  return {configured,enforced,mode:billingMode(),amountPaise:billingAmountPaise(),currency:'INR',premium,paidUntil,subscriptionId:saved?.subscriptionId||null,status:saved?.status||'free',cancellationScheduled:!!saved?.cancellationScheduled,splitLimit:premium||!enforced?null:FREE_SPLIT_LIMIT,testAccessDurationSeconds:billingMode()==='test'&&saved?.mode==='test'&&saved?.testAccessDurationSeconds===60?60:null,accessSource:manuallyGranted?'manual':premium?'subscription':null};
+  const configuredIntro=billingIntroOffer();
+  const introEligible=!manuallyGranted && !premium && !!configuredIntro && isIntroOfferEligible(saved);
+  const hasSavedIntro=premium && typeof saved?.introAmountPaise==='number' && typeof saved?.introCycles==='number' && !!saved?.offerId;
+  const introAmountPaise=hasSavedIntro?saved!.introAmountPaise:introEligible?configuredIntro!.amountPaise:null;
+  const introCycles=hasSavedIntro?saved!.introCycles:introEligible?configuredIntro!.cycles:null;
+  const paidCount=typeof saved?.paidCount==='number'?saved.paidCount:0;
+  const amountPaise=premium&&typeof saved?.amountPaise==='number'&&saved.amountPaise>0?saved.amountPaise:billingAmountPaise();
+  return {configured,enforced,mode:billingMode(),amountPaise,currency:'INR',introAmountPaise,introCycles,introEligible,paidCount,premium,paidUntil,subscriptionId:saved?.subscriptionId||null,status:saved?.status||'free',cancellationScheduled:!!saved?.cancellationScheduled,splitLimit:premium||!enforced?null:FREE_SPLIT_LIMIT,testAccessDurationSeconds:billingMode()==='test'&&saved?.mode==='test'&&saved?.testAccessDurationSeconds===60?60:null,accessSource:manuallyGranted?'manual':premium?'subscription':null};
 }
 export async function billingStatus(uid:string, fresh=false):Promise<BillingStatus> {
   return billingStatusFromAccount(adminCredential()?await readBillingAccount(uid,fresh):null);
@@ -69,7 +98,7 @@ export async function refreshSubscription(uid:string, id:string, eventId?:string
     return previous;
   }
   const subscription=await razorpay<Subscription>(`subscriptions/${id}`);
-  if(subscription.plan_id!==(previous?.planId||process.env.RAZORPAY_PLAN_ID)||subscription.notes?.firebase_uid!==uid)throw new ServerError(403,'Subscription verification failed.');
+  if(subscription.plan_id!==(previous?.planId||process.env.RAZORPAY_PLAN_ID)||subscription.notes?.firebase_uid!==uid||(previous?.offerId&&subscription.offer_id&&subscription.offer_id!==previous.offerId))throw new ServerError(403,'Subscription verification failed.');
   let changes:Record<string,unknown>;
   if(subscription.status==='created'){
     changes={subscriptionId:id,status:'created',paidUntil:null,testAccessExpiresAt:null,cancellationScheduled:false,mode:billingMode()};
@@ -78,12 +107,14 @@ export async function refreshSubscription(uid:string, id:string, eventId?:string
     const second=first.items.length===100?await razorpay<{items:any[]}>(`invoices?subscription_id=${id}&count=100&skip=100`):{items:[]};
     const invoices=[...first.items,...second.items];
     if((subscription.paid_count||0)>invoices.filter(invoice=>invoice.status==='paid').length)throw new ServerError(503,'Payment invoices are still updating. Please refresh shortly.');
-    const invoicePaidUntil=paidThrough(invoices,id,previous?.amountPaise||billingAmountPaise());
+    const savedIntro=previous?.offerId&&typeof previous?.introAmountPaise==='number'&&typeof previous?.introCycles==='number'?{amountPaise:previous.introAmountPaise,cycles:previous.introCycles}:null;
+    const invoicePaidUntil=paidThrough(invoices,id,previous?.amountPaise||billingAmountPaise(),savedIntro);
     // Persist the first verified deadline; refreshes never restart sandbox time.
     const shortTest=billingMode()==='test'&&previous?.mode==='test'&&previous?.testAccessDurationSeconds===60;
     const testAccessExpiresAt=shortTest&&invoicePaidUntil>0?(typeof previous?.testAccessExpiresAt==='number'?previous.testAccessExpiresAt:Date.now()+60000):null;
     const paidUntil=testAccessExpiresAt===null?invoicePaidUntil:Math.min(invoicePaidUntil,testAccessExpiresAt);
-    changes={subscriptionId:id,status:subscription.status,paidUntil:paidUntil||null,testAccessExpiresAt,cancellationScheduled:['cancelled','completed','expired'].includes(subscription.status)?false:!!previous?.cancellationScheduled,mode:billingMode()};
+    const verifiedPaid=invoicePaidUntil>0;
+    changes={subscriptionId:id,status:subscription.status,paidUntil:paidUntil||null,testAccessExpiresAt,cancellationScheduled:['cancelled','completed','expired'].includes(subscription.status)?false:!!previous?.cancellationScheduled,mode:billingMode(),paidCount:typeof subscription.paid_count==='number'?subscription.paid_count:(previous?.paidCount||0),...(verifiedPaid?{hasPaidSubscription:true,...(previous?.offerId?{introOfferUsed:true}:{})}:{})};
   }
   if(previous?.retryingSubscriptionId===id&&['cancelled','active','authenticated','completed','expired'].includes(subscription.status)){changes.creatingUntil=0;changes.retryingSubscriptionId=null;}
   const changed=Object.entries(changes).some(([key,value])=>previous?.[key]!==value);
@@ -105,12 +136,16 @@ export async function subscriptionCheckout(uid:string) {
   if((account?.deletingUntil||0)>Date.now())throw new ServerError(409,'Account deletion is in progress.');
   if((account?.creatingUntil||0)>Date.now())throw new ServerError(409,'Checkout is being prepared. Retry in a moment.');
   if(hasPlusAccess(account))throw new ServerError(409,'You already have paid access. Refresh or manage it in Profile.','SUBSCRIPTION_REFRESH_REQUIRED');
+  const introOffer=isIntroOfferEligible(account)?billingIntroOffer():null;
   if(account?.subscriptionId){
     const checkout=await razorpay<Subscription>(`subscriptions/${account.subscriptionId}`);
     if(checkout.notes?.firebase_uid!==uid)throw new ServerError(403,'This subscription belongs to another account.');
-    if(['created','authenticated'].includes(checkout.status)&&checkout.plan_id===process.env.RAZORPAY_PLAN_ID)return {subscriptionId:checkout.id,resuming:true};
+    const desiredOfferId=introOffer?.offerId??null;
+    const existingOfferId=checkout.offer_id??account.offerId??null;
+    const matchesCurrentOffer=checkout.plan_id===process.env.RAZORPAY_PLAN_ID&&existingOfferId===desiredOfferId;
+    if(['created','authenticated'].includes(checkout.status)&&matchesCurrentOffer)return {subscriptionId:checkout.id,resuming:true,amountPaise:account.amountPaise||billingAmountPaise(),introAmountPaise:introOffer?.amountPaise??null,introCycles:introOffer?.cycles??null};
     const terminal=['cancelled','completed','expired'].includes(checkout.status);
-    if(!terminal&&!(checkout.status==='created'&&checkout.plan_id!==process.env.RAZORPAY_PLAN_ID))throw new ServerError(409,'You already have a subscription. Refresh or manage it in Profile.','SUBSCRIPTION_REFRESH_REQUIRED');
+    if(!terminal&&!(checkout.status==='created'&&!matchesCurrentOffer))throw new ServerError(409,'You already have a subscription. Refresh or manage it in Profile.','SUBSCRIPTION_REFRESH_REQUIRED');
   }
   // The precondition atomically acquires the lease only if the account has not
   // changed since our read (including concurrent deletion/manual access).
@@ -122,16 +157,16 @@ export async function subscriptionCheckout(uid:string) {
   try{
     const plan=await razorpay(`plans/${process.env.RAZORPAY_PLAN_ID}`);
     if(plan.period!=='monthly'||plan.interval!==1||plan.item?.amount!==billingAmountPaise()||plan.item?.currency!=='INR')throw new ServerError(503,`The subscription plan must be INR ${billingAmountPaise()/100}/month.`);
-    created=await razorpay<Subscription>('subscriptions',{plan_id:process.env.RAZORPAY_PLAN_ID,total_count:120,quantity:1,customer_notify:1,notes:{firebase_uid:uid}});
+    created=await razorpay<Subscription>('subscriptions',{plan_id:process.env.RAZORPAY_PLAN_ID,total_count:120,quantity:1,customer_notify:1,...(introOffer?{offer_id:introOffer.offerId}:{}),notes:{firebase_uid:uid}});
     const id=created.id;
     // Account and ownership mapping commit together. A changed lease/account
     // rejects the entire commit, so an overlapping action cannot be overwritten.
     await commitWrites([
-      conditionalDocumentWrite(path,{...account,subscriptionId:id,status:'created',paidUntil:null,testAccessExpiresAt:null,cancellationScheduled:false,creatingUntil:0,retryingSubscriptionId:null,lease,mode:billingMode(),planId:process.env.RAZORPAY_PLAN_ID,amountPaise:billingAmountPaise(),testAccessDurationSeconds:null,updatedAt:Date.now()},leaseVersion),
+      conditionalDocumentWrite(path,{...account,subscriptionId:id,status:'created',paidUntil:null,testAccessExpiresAt:null,cancellationScheduled:false,creatingUntil:0,retryingSubscriptionId:null,lease,mode:billingMode(),planId:process.env.RAZORPAY_PLAN_ID,amountPaise:billingAmountPaise(),offerId:introOffer?.offerId??null,introAmountPaise:introOffer?.amountPaise??null,introCycles:introOffer?.cycles??null,paidCount:0,testAccessDurationSeconds:null,updatedAt:Date.now()},leaseVersion),
       documentWrite(`billingSubscriptions/${id}`,{uid,createdAt:Date.now()})
     ]);
     await invalidateBillingAccount(uid);
-    return {subscriptionId:id,resuming:false};
+    return {subscriptionId:id,resuming:false,amountPaise:billingAmountPaise(),introAmountPaise:introOffer?.amountPaise??null,introCycles:introOffer?.cycles??null};
   }catch(error){
     if(created)await razorpay(`subscriptions/${created.id}/cancel`,{cancel_at_cycle_end:false}).catch(()=>{});
     await commitWrites([conditionalDocumentWrite(path,{creatingUntil:0},leaseVersion,true)]).catch(()=>{});

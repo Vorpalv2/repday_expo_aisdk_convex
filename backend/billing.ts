@@ -24,7 +24,7 @@ export async function startCheckout(onPaymentFailure?:(message:string)=>void):Pr
 }
 async function openCheckout(onPaymentFailure?: (message:string)=>void,authorizationChecked=false):Promise<BillingStatus|null>{
  if(Platform.OS!=='web')throw new Error('Open Repday in your browser to subscribe.');
- let data:{subscriptionId:string;keyId:string;email:string;mode:string;amountPaise:number;resuming?:boolean};
+ let data:{subscriptionId:string;keyId:string;email:string;mode:string;amountPaise:number;introAmountPaise?:number|null;introCycles?:number|null;resuming?:boolean};
  try{data=await billingRequest('/api/billing/subscribe',{});}catch(error){
   if(error instanceof BillingApiError&&error.code==='SUBSCRIPTION_REFRESH_REQUIRED'){
    const status=await billingRequest<BillingStatus>('/api/billing/refresh',{});
@@ -43,7 +43,7 @@ async function openCheckout(onPaymentFailure?: (message:string)=>void,authorizat
  const fail=(error:Error)=>{if(settled)return;settled=true;reject(error);};
  const checkout=new (window as any).Razorpay({
   key:data.keyId,subscription_id:data.subscriptionId,name:'Repday Plus',image:'https://repday.expo.app/icons/repday-login-192.png',
-  description:`₹${data.amountPaise/100}/month${data.mode==='test'?' · Test Mode · No real money':''}`,
+  description:`${data.introAmountPaise&&data.introCycles?`₹${data.introAmountPaise/100}/month for ${data.introCycles} months, then ₹${data.amountPaise/100}/month`:`₹${data.amountPaise/100}/month`}${data.mode==='test'?' · Test Mode · No real money':''}`,
   prefill:{email:data.email},theme:{color:'#3478f6'},retry:{enabled:true},
   handler:async(response:unknown)=>{
    if(verifying||settled)return;
