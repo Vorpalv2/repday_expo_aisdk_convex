@@ -80,7 +80,7 @@ async function request(resource: string, body?: unknown, method = 'POST', option
   if (optional && response.status === 404) return null;
   if (!response.ok) {
     const data = await response.json().catch(() => ({})) as { error?: { status?: string } };
-    const conflict=response.status===409||response.status===412||data.error?.status==='FAILED_PRECONDITION';
+    const conflict=response.status===409||response.status===412||data.error?.status==='FAILED_PRECONDITION'||data.error?.status==='ALREADY_EXISTS';
     throw new ServerError(conflict?409:503,conflict?'Billing changed. Please retry your action.':'Billing storage is temporarily unavailable.',data.error?.status);
   }
   return response.json();

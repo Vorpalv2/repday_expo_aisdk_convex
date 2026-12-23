@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { Move, Session, WorkoutRecord, WorkoutSettings } from '../../backend/contracts';
 import { splitSessions, type SplitDocument } from '../../backend/firebase/splitCache';
 import { EXERCISES, type Exercise } from '../../data/exercises';
+import { activityWeek } from '../activityWeek';
 import { computePersonalBests } from '../personalBests';
 import {
   effectiveSessionIdForDayKey,
@@ -9,10 +10,20 @@ import {
   restDayKey,
   shiftDayKey,
   swapAdjacentScheduleOverrides,
+  weekdayIndexForDayKey,
   type RestDays,
   type ScheduleOverrides,
 } from '../restDays';
-import { commitWrites, documentWrite, listDocuments, queryDocuments, readDocument, ServerError } from './firebaseAdmin';
+import {
+  commitWrites,
+  conditionalDocumentWrite,
+  documentDelete,
+  documentWrite,
+  listDocuments,
+  queryDocuments,
+  readDocument,
+  ServerError,
+} from './firebaseAdmin';
 
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'] as const;
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
@@ -63,6 +74,20 @@ async function writeHistoryCache(uid: string, value: HistoryCachePayload): Promi
       signal: AbortSignal.timeout(2000),
     });
   } catch { /* Firestore remains authoritative if cache write fails. */ }
+}
+
+async function invalidateHistoryCache(uid: string): Promise<void> {
+  const url = process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+  if (!url || !token) return;
+  try {
+    await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(['DEL', historyCacheKey(uid)]),
+      signal: AbortSignal.timeout(2000),
+    });
+  } catch { /* History cache also expires automatically in 2 minutes. */ }
 }
 
 async function loadCachedHistory(uid: string, warmAuth: boolean): Promise<HistoryCachePayload> {
@@ -293,7 +318,12 @@ async function listSplitsTool(uid: string) {
   };
 }
 
-async function getTodayWorkoutTool(uid: string) {
+const todayWorkoutInput = z.object({
+  dayOffset: z.number().int().min(-7).max(7).optional(),
+});
+
+async function getTodayWorkoutTool(uid: string, rawArgs: unknown = {}) {
+  const { dayOffset = 0 } = todayWorkoutInput.parse(rawArgs ?? {});
   const settings = await loadSettings(uid);
   const timeZone = settings.timeZone || 'Asia/Kolkata';
   const unit = settings.weightUnit === 'lb' ? 'lb' : 'kg';
@@ -302,9 +332,11 @@ async function getTodayWorkoutTool(uid: string) {
   const scheduleOverrides = (settings.scheduleOverrides ?? {}) as ScheduleOverrides;
   const now = Date.now();
   const todayKey = restDayKey(now, timeZone);
-  const todayRest = isRestDay(now, timeZone, weeklyPlan, restDays, scheduleOverrides);
-  if (todayRest) {
-    return { date: todayKey, timeZone, weightUnit: unit, isRestDay: true, split: null };
+  const targetKey = dayOffset === 0 ? todayKey : shiftDayKey(todayKey, dayOffset);
+  const dayName = WEEK_DAYS[weekdayIndexForDayKey(targetKey)];
+  const effectiveId = effectiveSessionIdForDayKey(targetKey, weeklyPlan, restDays, scheduleOverrides);
+  if (effectiveId === null) {
+    return { date: targetKey, day: dayName, dayOffset, timeZone, weightUnit: unit, isRestDay: true, split: null };
   }
 
   const focusDraft = settings.focusDraft;
@@ -330,22 +362,22 @@ async function getTodayWorkoutTool(uid: string) {
     })),
   });
 
-  if (focusDraft?.session && focusDraft.day === new Date(now).toDateString()) {
-    return { date: todayKey, timeZone, weightUnit: unit, isRestDay: false, split: formatSplit(focusDraft.session, true) };
+  if (dayOffset === 0 && focusDraft?.session && focusDraft.day === new Date(now).toDateString()) {
+    return { date: targetKey, day: dayName, dayOffset, timeZone, weightUnit: unit, isRestDay: false, split: formatSplit(focusDraft.session, true) };
   }
 
-  const todayScheduledId = effectiveSessionIdForDayKey(todayKey, weeklyPlan, restDays, scheduleOverrides) ?? settings.selectedSessionId ?? null;
-  if (!todayScheduledId) {
-    return { date: todayKey, timeZone, weightUnit: unit, isRestDay: false, split: null, note: 'No split is assigned for today.' };
+  const scheduledId = effectiveId ?? (dayOffset === 0 ? settings.selectedSessionId ?? null : null);
+  if (!scheduledId) {
+    return { date: targetKey, day: dayName, dayOffset, timeZone, weightUnit: unit, isRestDay: false, split: null, note: `No split is assigned for ${dayOffset === 0 ? 'today' : dayName}.` };
   }
 
-  const rawSplit = (await readDocument(`users/${uid}/splits/${encodeURIComponent(todayScheduledId)}`)) as SplitDocument | null;
+  const rawSplit = (await readDocument(`users/${uid}/splits/${encodeURIComponent(scheduledId)}`)) as SplitDocument | null;
   if (!rawSplit?.data) {
-    return { date: todayKey, timeZone, weightUnit: unit, isRestDay: false, split: null, note: `Scheduled split (${todayScheduledId}) was not found.` };
+    return { date: targetKey, day: dayName, dayOffset, timeZone, weightUnit: unit, isRestDay: false, split: null, note: `Scheduled split (${scheduledId}) was not found.` };
   }
 
   const merged = (splitSessions([rawSplit]) as Session[])[0];
-  return { date: todayKey, timeZone, weightUnit: unit, isRestDay: false, split: formatSplit(merged, false) };
+  return { date: targetKey, day: dayName, dayOffset, timeZone, weightUnit: unit, isRestDay: false, split: formatSplit(merged, false) };
 }
 
 const recentWorkoutsInput = z.object({
@@ -850,11 +882,545 @@ async function setTodayRestDayTool(uid: string, rawArgs: unknown) {
   };
 }
 
+type ActiveMcpWorkout = {
+  userId: string;
+  id: string;
+  splitId: string | null;
+  startedAt: number;
+  updatedAt: number;
+  weightUnit: 'kg' | 'lb';
+  timeZone: string;
+  session: Session;
+  originalSets: Record<string, Array<{ weight: string; reps: string }>>;
+};
+
+const activeWorkoutPath = (uid: string) => `users/${uid}/activeWorkouts/current`;
+
+const compactName = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, '');
+const singularize = (token: string) => (token.length > 3 && token.endsWith('s') ? token.slice(0, -1) : token);
+
+function findActiveMoveIndex(moves: Move[], moveKey?: string, exerciseName?: string): number {
+  if (moveKey) {
+    const byKey = moves.findIndex(move => move.key === moveKey);
+    if (byKey >= 0) return byKey;
+  }
+  if (!exerciseName) return -1;
+  const norm = normalizeName(exerciseName);
+  const compact = singularize(compactName(exerciseName));
+  if (!norm) return -1;
+
+  const exact = moves.findIndex(move => normalizeName(move.name) === norm);
+  if (exact >= 0) return exact;
+
+  const sub = moves.findIndex(move => {
+    const candidate = normalizeName(move.name);
+    return candidate.includes(norm) || norm.includes(candidate);
+  });
+  if (sub >= 0) return sub;
+
+  if (compact.length >= 3) {
+    const compactMatch = moves.findIndex(move => compactName(move.name).includes(compact));
+    if (compactMatch >= 0) return compactMatch;
+  }
+
+  const tokens = norm.split(' ').map(singularize).filter(token => token.length >= 2);
+  if (tokens.length > 0) {
+    const tokenMatch = moves.findIndex(move => {
+      const candNorm = normalizeName(move.name);
+      const candCompact = compactName(move.name);
+      return tokens.every(token => candNorm.includes(token) || candCompact.includes(token));
+    });
+    if (tokenMatch >= 0) return tokenMatch;
+  }
+
+  return -1;
+}
+
+function formatActiveWorkout(active: ActiveMcpWorkout, extra: Record<string, unknown> = {}) {
+  const unit = active.weightUnit === 'lb' ? 'lb' : 'kg';
+  let completedSets = 0;
+  let totalSets = 0;
+  let completedExercises = 0;
+  let volumeKg = 0;
+
+  const exercises = active.session.moves.map(move => {
+    const doneCount = move.sets.filter(set => set.done).length;
+    completedSets += doneCount;
+    totalSets += move.sets.length;
+    if (doneCount > 0) completedExercises += 1;
+    for (const set of move.sets) {
+      if (set.done) volumeKg += (Number(set.weight) || 0) * (Number(set.reps) || 0);
+    }
+    return {
+      key: move.key,
+      name: move.name,
+      target: move.target ?? null,
+      equipment: move.equipment ?? null,
+      completedSets: doneCount,
+      totalSets: move.sets.length,
+      allDone: move.sets.length > 0 && doneCount === move.sets.length,
+      sets: move.sets.map((set, idx) => ({
+        setNumber: idx + 1,
+        weightKg: Number(set.weight) || 0,
+        weightDisplay: displayWeightNumber(Number(set.weight) || 0, unit),
+        reps: Number(set.reps) || 0,
+        done: Boolean(set.done),
+      })),
+    };
+  });
+
+  return {
+    active: true,
+    workoutId: active.id,
+    splitId: active.splitId,
+    name: active.session.name,
+    description: active.session.description ?? '',
+    startedAt: new Date(active.startedAt).toISOString(),
+    elapsedMinutes: Math.max(0, Math.round((Date.now() - active.startedAt) / 60000)),
+    weightUnit: unit,
+    timeZone: active.timeZone,
+    completedSets,
+    totalSets,
+    completedExercises,
+    totalExercises: active.session.moves.length,
+    volumeKg: Math.round(volumeKg),
+    volumeDisplay: displayWeightNumber(volumeKg, unit),
+    exercises,
+    ...extra,
+  };
+}
+
+const startWorkoutInput = z.object({
+  splitId: z.string().min(1).max(200).optional(),
+  dayOffset: z.number().int().min(-7).max(7).optional(),
+  replaceExisting: z.boolean().optional(),
+});
+
+async function startWorkoutTool(uid: string, rawArgs: unknown, warmAuth: boolean) {
+  const { splitId: requestedSplit, dayOffset = 0, replaceExisting = false } = startWorkoutInput.parse(rawArgs ?? {});
+  const settings = await loadSettings(uid);
+  const timeZone = settings.timeZone || 'Asia/Kolkata';
+  const weightUnit: 'kg' | 'lb' = settings.weightUnit === 'lb' ? 'lb' : 'kg';
+  const now = Date.now();
+
+  let session: Session | null = null;
+  let resolvedSplitId: string | null = null;
+
+  if (requestedSplit) {
+    const direct = (await readDocument(`users/${uid}/splits/${encodeURIComponent(requestedSplit)}`)) as SplitDocument | null;
+    if (direct?.data) {
+      session = (splitSessions([direct]) as Session[])[0];
+      resolvedSplitId = session.id;
+    } else if (warmAuth) {
+      const allSplits = splitSessions(await loadSplitDocs(uid)) as Session[];
+      const targetNorm = normalizeName(requestedSplit);
+      const found = allSplits.find(item => item.id === requestedSplit || normalizeName(item.name) === targetNorm || normalizeName(item.name).includes(targetNorm));
+      if (found) {
+        session = found;
+        resolvedSplitId = found.id;
+      }
+    }
+    if (!session) throw new ServerError(404, `Split not found: ${requestedSplit}`);
+  } else {
+    const weeklyPlan = normalizeWeeklyPlan(settings.weeklyPlan);
+    const restDays = (settings.restDays ?? {}) as RestDays;
+    const scheduleOverrides = (settings.scheduleOverrides ?? {}) as ScheduleOverrides;
+    const todayKey = restDayKey(now, timeZone);
+    const targetKey = dayOffset === 0 ? todayKey : shiftDayKey(todayKey, dayOffset);
+    const effectiveId = effectiveSessionIdForDayKey(targetKey, weeklyPlan, restDays, scheduleOverrides);
+    if (effectiveId === null) {
+      throw new ServerError(400, `${dayOffset === 0 ? 'Today' : targetKey} is scheduled as a rest day. Pass a splitId or dayOffset to start a specific workout anyway.`);
+    }
+    if (dayOffset === 0 && settings.focusDraft?.session && settings.focusDraft.day === new Date(now).toDateString()) {
+      session = settings.focusDraft.session;
+      resolvedSplitId = session.id;
+    } else {
+      const scheduledId = effectiveId ?? (dayOffset === 0 ? settings.selectedSessionId ?? null : null);
+      if (!scheduledId) {
+        throw new ServerError(404, 'No split is assigned for that day. Pass splitId to choose a split.');
+      }
+      const rawSplit = (await readDocument(`users/${uid}/splits/${encodeURIComponent(scheduledId)}`)) as SplitDocument | null;
+      if (!rawSplit?.data) throw new ServerError(404, `Scheduled split (${scheduledId}) was not found.`);
+      session = (splitSessions([rawSplit]) as Session[])[0];
+      resolvedSplitId = session.id;
+    }
+  }
+
+  const freshSession: Session = {
+    ...session,
+    moves: session.moves.map(move => ({
+      ...move,
+      sets: move.sets.map(set => ({
+        weight: String(set.weight ?? '0'),
+        reps: String(set.reps ?? '10'),
+        done: false,
+        addedDuringWorkout: false,
+      })),
+    })),
+  };
+
+  const originalSets: Record<string, Array<{ weight: string; reps: string }>> = {};
+  for (const move of freshSession.moves) {
+    originalSets[move.key] = move.sets.map(set => ({ weight: set.weight, reps: set.reps }));
+  }
+
+  const activeDoc: ActiveMcpWorkout = {
+    userId: uid,
+    id: String(now),
+    splitId: resolvedSplitId,
+    startedAt: now,
+    updatedAt: now,
+    weightUnit,
+    timeZone,
+    session: freshSession,
+    originalSets,
+  };
+
+  try {
+    const write = replaceExisting
+      ? documentWrite(activeWorkoutPath(uid), activeDoc)
+      : conditionalDocumentWrite(activeWorkoutPath(uid), activeDoc, null);
+    await commitWrites([write]);
+  } catch (error) {
+    if (!replaceExisting && error instanceof ServerError && error.status === 409) {
+      if (warmAuth) {
+        const existing = (await readDocument(activeWorkoutPath(uid))) as ActiveMcpWorkout | null;
+        if (existing?.session) {
+          return formatActiveWorkout(existing, {
+            alreadyActive: true,
+            note: 'A workout is already in progress. Continue logging sets, call finish_workout, or call start_workout with replaceExisting: true.',
+          });
+        }
+      }
+      throw new ServerError(409, 'A workout is already in progress. Call get_active_workout to inspect it, finish_workout to complete/discard it, or start_workout with replaceExisting: true.');
+    }
+    throw error;
+  }
+
+  return formatActiveWorkout(activeDoc, { alreadyActive: false });
+}
+
+async function getActiveWorkoutTool(uid: string) {
+  const active = (await readDocument(activeWorkoutPath(uid))) as ActiveMcpWorkout | null;
+  if (!active?.session) {
+    return { active: false, message: 'No workout is currently in progress. Call start_workout to begin today’s workout.' };
+  }
+  return formatActiveWorkout(active);
+}
+
+const logWorkoutSetsInput = z.object({
+  exerciseName: z.string().min(1).max(160),
+  moveKey: z.string().min(1).max(160).optional(),
+  sets: z.array(z.object({
+    setNumber: z.number().int().min(1).max(30).optional(),
+    weight: z.union([z.number(), z.string()]).optional(),
+    reps: z.union([z.number(), z.string()]).optional(),
+    done: z.boolean().optional(),
+  })).min(1).max(30).optional(),
+  setCount: z.number().int().min(1).max(30).optional(),
+  weight: z.union([z.number(), z.string()]).optional(),
+  reps: z.union([z.number(), z.string()]).optional(),
+  completeAll: z.boolean().optional(),
+  addIfMissing: z.boolean().optional(),
+});
+
+async function logWorkoutSetsTool(uid: string, rawArgs: unknown) {
+  const input = logWorkoutSetsInput.parse(rawArgs ?? {});
+  const active = (await readDocument(activeWorkoutPath(uid))) as ActiveMcpWorkout | null;
+  if (!active?.session) {
+    throw new ServerError(404, 'No active workout in progress. Call start_workout first.');
+  }
+
+  const moves = active.session.moves.map(move => ({
+    ...move,
+    sets: move.sets.map(set => ({ ...set })),
+  }));
+  let moveIndex = findActiveMoveIndex(moves, input.moveKey, input.exerciseName);
+  let addedNewExercise = false;
+
+  if (moveIndex < 0) {
+    if (input.addIfMissing === false) {
+      throw new ServerError(404, `Exercise "${input.exerciseName}" is not in the active workout.`);
+    }
+    const known = matchCatalogExercise(input.exerciseName);
+    const initialCount = input.sets?.length ?? input.setCount ?? 3;
+    const defaultWeight = input.weight !== undefined ? toStringWeight(input.weight) : '0';
+    const defaultReps = input.reps !== undefined ? toStringReps(input.reps) : '10';
+    moves.push({
+      key: `${known?.id ?? 'mcp'}-${Date.now().toString(36)}`,
+      name: known?.name ?? input.exerciseName.trim(),
+      restSeconds: '90',
+      image: known?.image,
+      gif_url: known?.gif_url,
+      target: known?.target,
+      equipment: known?.equipment,
+      instructions: known?.instructions,
+      instruction_steps: known?.instruction_steps,
+      activeSessionOnly: true,
+      sets: Array.from({ length: initialCount }, () => ({
+        weight: defaultWeight,
+        reps: defaultReps,
+        done: false,
+        addedDuringWorkout: true,
+      })),
+    });
+    moveIndex = moves.length - 1;
+    addedNewExercise = true;
+  }
+
+  const move = moves[moveIndex];
+  const fallbackReps = (idx: number) => move.sets[idx]?.reps ?? move.sets.at(-1)?.reps ?? '10';
+  const fallbackWeight = (idx: number) => move.sets[idx]?.weight ?? move.sets.at(-1)?.weight ?? '0';
+
+  if (input.sets && input.sets.length > 0) {
+    const usesExplicitNumbers = input.sets.some(set => set.setNumber !== undefined);
+    input.sets.forEach((entry, idx) => {
+      const targetIndex = usesExplicitNumbers ? (entry.setNumber ?? idx + 1) - 1 : idx;
+      while (move.sets.length <= targetIndex) {
+        move.sets.push({
+          weight: fallbackWeight(move.sets.length),
+          reps: fallbackReps(move.sets.length),
+          done: false,
+          addedDuringWorkout: true,
+        });
+      }
+      const existing = move.sets[targetIndex];
+      move.sets[targetIndex] = {
+        ...existing,
+        weight: entry.weight !== undefined ? toStringWeight(entry.weight) : existing.weight,
+        reps: entry.reps !== undefined ? toStringReps(entry.reps) : existing.reps,
+        done: entry.done ?? true,
+      };
+    });
+  } else if (input.setCount !== undefined || input.weight !== undefined || input.reps !== undefined) {
+    const count = input.setCount ?? move.sets.length;
+    const nextWeight = input.weight !== undefined ? toStringWeight(input.weight) : undefined;
+    const nextReps = input.reps !== undefined ? toStringReps(input.reps) : undefined;
+    for (let i = 0; i < count; i += 1) {
+      if (i >= move.sets.length) {
+        move.sets.push({
+          weight: nextWeight ?? fallbackWeight(i),
+          reps: nextReps ?? fallbackReps(i),
+          done: true,
+          addedDuringWorkout: true,
+        });
+      } else {
+        move.sets[i] = {
+          ...move.sets[i],
+          weight: nextWeight ?? move.sets[i].weight,
+          reps: nextReps ?? move.sets[i].reps,
+          done: true,
+        };
+      }
+    }
+  } else if (input.completeAll) {
+    move.sets = move.sets.map(set => ({ ...set, done: true }));
+  } else {
+    throw new ServerError(400, 'Provide sets, setCount/weight/reps, or completeAll: true.');
+  }
+
+  const updated: ActiveMcpWorkout = {
+    ...active,
+    updatedAt: Date.now(),
+    session: { ...active.session, moves },
+  };
+  await commitWrites([documentWrite(activeWorkoutPath(uid), updated)]);
+
+  return formatActiveWorkout(updated, {
+    loggedExercise: move.name,
+    addedNewExercise,
+  });
+}
+
+const finishWorkoutInput = z.object({
+  discard: z.boolean().optional(),
+  durationMinutes: z.number().min(1).max(600).optional(),
+});
+
+function firestoreIncrement(value: number) {
+  return Number.isInteger(value) ? { integerValue: String(value) } : { doubleValue: value };
+}
+
+async function finishWorkoutTool(uid: string, rawArgs: unknown, warmAuth: boolean) {
+  const { discard = false, durationMinutes } = finishWorkoutInput.parse(rawArgs ?? {});
+  if (discard) {
+    const active = (await readDocument(activeWorkoutPath(uid))) as ActiveMcpWorkout | null;
+    if (!active?.session) {
+      return { discarded: false, message: 'No active workout to discard.' };
+    }
+    await commitWrites([documentDelete(activeWorkoutPath(uid))]);
+    return { discarded: true, name: active.session.name, message: 'Active workout discarded without saving to history.' };
+  }
+
+  const [active, settings] = await Promise.all([
+    readDocument(activeWorkoutPath(uid)) as Promise<ActiveMcpWorkout | null>,
+    loadSettings(uid),
+  ]);
+  if (!active?.session) {
+    throw new ServerError(404, 'No active workout in progress. Call start_workout first.');
+  }
+
+  const completedAt = Date.now();
+  const savedSession: Session = {
+    ...active.session,
+    moves: active.session.moves.map(({ activeSessionOnly: _local, addToSplitOnFinish: _optIn, ...move }) => ({
+      ...move,
+      sets: move.sets.map(({ addedDuringWorkout: _added, ...set }) => ({ ...set })),
+    })),
+  };
+
+  const completedSets = savedSession.moves.reduce((sum, move) => sum + move.sets.filter(set => set.done).length, 0);
+  if (completedSets === 0) {
+    throw new ServerError(400, 'No completed sets logged yet. Log at least one set first, or call finish_workout with discard: true.');
+  }
+
+  const volumeKg = savedSession.moves.reduce(
+    (sum, move) =>
+      sum +
+      move.sets
+        .filter(set => set.done)
+        .reduce((acc, set) => acc + (Number(set.weight) || 0) * (Number(set.reps) || 0), 0),
+    0,
+  );
+  const exercisesPerformed = savedSession.moves.filter(move => move.sets.some(set => set.done)).length;
+  const durationSeconds = durationMinutes !== undefined
+    ? Math.round(durationMinutes * 60)
+    : Math.max(60, Math.round((completedAt - active.startedAt) / 1000));
+
+  const record: WorkoutRecord = {
+    id: String(completedAt),
+    name: savedSession.name,
+    startedAt: active.startedAt,
+    duration: durationSeconds,
+    volume: volumeKg,
+    sets: completedSets,
+    exercises: exercisesPerformed,
+    session: savedSession,
+  };
+
+  const timeZone = settings.timeZone || active.timeZone || 'Asia/Kolkata';
+  const unit: 'kg' | 'lb' = settings.weightUnit === 'lb' ? 'lb' : 'kg';
+  const workoutWeekKey = restDayKey(activityWeek(record.startedAt, timeZone, 0).start, timeZone);
+  const workoutMonthKey = restDayKey(record.startedAt, timeZone).slice(0, 7);
+  const currentWeekKey = restDayKey(activityWeek(completedAt, timeZone, 0).start, timeZone);
+  const currentMonthKey = restDayKey(completedAt, timeZone).slice(0, 7);
+  const sameWeek = settings.currentWeekKey === currentWeekKey && workoutWeekKey === currentWeekKey;
+  const sameMonth = settings.currentMonthKey === currentMonthKey && workoutMonthKey === currentMonthKey;
+
+  // Detect progressive-overload target changes against the split snapshot taken at start_workout.
+  const targetEntries: Record<string, { moveKey: string; setIndex: number; weight: string; reps: string }> = {};
+  if (active.splitId) {
+    const baseline = active.originalSets ?? {};
+    for (const move of active.session.moves) {
+      if (move.activeSessionOnly) continue;
+      const prevSets = baseline[move.key];
+      if (!Array.isArray(prevSets)) continue;
+      move.sets.forEach((set, setIndex) => {
+        if (!set.done) return;
+        const prev = prevSets[setIndex];
+        if (!prev || prev.weight !== set.weight || prev.reps !== set.reps) {
+          const targetKey = `${encodeURIComponent(move.key)}_set_${setIndex}`;
+          targetEntries[targetKey] = { moveKey: move.key, setIndex, weight: set.weight, reps: set.reps };
+        }
+      });
+    }
+  }
+  const targetKeys = Object.keys(targetEntries);
+
+  const settingsFields: Record<string, unknown> = {
+    currentWeekKey,
+    currentMonthKey,
+    updatedAt: completedAt,
+  };
+  const settingsTransforms: Array<{ fieldPath: string; increment: Record<string, unknown> }> = [
+    { fieldPath: 'allTimeWeight', increment: firestoreIncrement(volumeKg) },
+    { fieldPath: 'allTimeWorkouts', increment: firestoreIncrement(1) },
+    { fieldPath: 'allTimeSets', increment: firestoreIncrement(completedSets) },
+  ];
+
+  if (sameWeek) {
+    settingsTransforms.push(
+      { fieldPath: 'currentWeekWeight', increment: firestoreIncrement(volumeKg) },
+      { fieldPath: 'currentWeekWorkouts', increment: firestoreIncrement(1) },
+      { fieldPath: 'currentWeekSets', increment: firestoreIncrement(completedSets) },
+    );
+  } else {
+    settingsFields.currentWeekWeight = volumeKg;
+    settingsFields.currentWeekWorkouts = 1;
+    settingsFields.currentWeekSets = completedSets;
+  }
+
+  if (sameMonth) {
+    settingsTransforms.push(
+      { fieldPath: 'currentMonthWeight', increment: firestoreIncrement(volumeKg) },
+      { fieldPath: 'currentMonthWorkouts', increment: firestoreIncrement(1) },
+      { fieldPath: 'currentMonthSets', increment: firestoreIncrement(completedSets) },
+    );
+  } else {
+    settingsFields.currentMonthWeight = volumeKg;
+    settingsFields.currentMonthWorkouts = 1;
+    settingsFields.currentMonthSets = completedSets;
+  }
+
+  if (targetKeys.length > 0) {
+    settingsFields.splitsMutationId = crypto.randomUUID();
+    settingsTransforms.push({ fieldPath: 'splitsRevision', increment: firestoreIncrement(1) });
+  }
+
+  const settingsWrite: Record<string, unknown> = documentWrite(`users/${uid}/settings/main`, settingsFields, true);
+  settingsWrite.updateTransforms = settingsTransforms;
+
+  const writes: unknown[] = [
+    documentWrite(
+      `users/${uid}/history/${encodeURIComponent(record.id)}`,
+      { clientId: record.id, data: record, startedAt: record.startedAt },
+      true,
+    ),
+    settingsWrite,
+    documentDelete(activeWorkoutPath(uid)),
+  ];
+
+  if (active.splitId && targetKeys.length > 0) {
+    const splitWrite = documentWrite(
+      `users/${uid}/splits/${encodeURIComponent(active.splitId)}`,
+      { setTargets: targetEntries },
+      false,
+    );
+    writes.push({
+      ...splitWrite,
+      updateMask: { fieldPaths: targetKeys.map(key => `setTargets.\`${key.replace(/`/g, '\\`')}\``) },
+    });
+  }
+
+  await commitWrites(writes);
+  if (warmAuth) await invalidateHistoryCache(uid);
+
+  return {
+    saved: true,
+    workoutId: record.id,
+    name: record.name,
+    date: restDayKey(record.startedAt, timeZone),
+    durationMinutes: round(durationSeconds / 60, 1),
+    volumeKg: Math.round(volumeKg),
+    volumeDisplay: displayWeightNumber(volumeKg, unit),
+    weightUnit: unit,
+    completedSets,
+    exercisesPerformed,
+    updatedSplitTargetsCount: targetKeys.length,
+  };
+}
+
 export const MCP_TOOLS = [
   {
     name: 'get_today_workout',
-    description: 'Fastest way to check today’s scheduled workout (including rest days, swaps, or today-only edits) along with all of its exercises and target weights/reps.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    description: 'Fastest way (only 2 DB reads) to check today’s, tomorrow’s, or any nearby day’s scheduled workout (including rest days, swaps, or today-only edits) along with all exercises and target weights/reps. Use dayOffset: 0 for today (default), 1 for tomorrow, -1 for yesterday, up to ±7.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        dayOffset: { type: 'integer', minimum: -7, maximum: 7, description: 'Day offset from today in the user’s timezone: 0 = today (default), 1 = tomorrow, 2 = in 2 days, -1 = yesterday.' },
+      },
+      additionalProperties: false,
+    },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
   },
   {
@@ -1030,6 +1596,73 @@ export const MCP_TOOLS = [
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
   },
   {
+    name: 'start_workout',
+    description: 'Start a live workout session in Repday (defaults to today’s scheduled split) and return all exercises and target weights/reps so the user can log sets via chat. Only 2 DB reads + 1 write.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        splitId: { type: 'string', description: 'Optional split ID or split name to start instead of today’s scheduled workout.' },
+        dayOffset: { type: 'integer', minimum: -7, maximum: 7, description: 'Optional day offset to start another day’s scheduled split (0 = today, 1 = tomorrow).' },
+        replaceExisting: { type: 'boolean', description: 'Set true to overwrite an already-active workout with a fresh session (default false).' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+  },
+  {
+    name: 'get_active_workout',
+    description: 'Check the currently running workout session, including completed sets, remaining exercises, elapsed time, and volume so far. Only 1 DB read.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+  },
+  {
+    name: 'log_workout_sets',
+    description: 'Log completed sets for an exercise in the active workout (weights in kg). Supports shorthand (e.g. setCount: 3, weight: 30 — keeps planned reps), per-set entries (sets: [{ weight, reps, setNumber? }]), or completeAll: true. Automatically adds the exercise to the session if it was not in today’s split. Only 1 DB read + 1 write.',
+    inputSchema: {
+      type: 'object',
+      required: ['exerciseName'],
+      properties: {
+        exerciseName: { type: 'string', description: 'Exercise name or partial match (e.g. "T-bar row", "Bench Press").' },
+        moveKey: { type: 'string', description: 'Optional exact move key from start_workout or get_active_workout.' },
+        sets: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 30,
+          description: 'Explicit set entries to log. Omit reps to keep planned reps; include setNumber (1-based) to update specific sets only.',
+          items: {
+            type: 'object',
+            properties: {
+              setNumber: { type: 'integer', minimum: 1, maximum: 30 },
+              weight: { type: ['number', 'string'], description: 'Weight lifted in kg.' },
+              reps: { type: ['number', 'string'], description: 'Reps completed.' },
+              done: { type: 'boolean', description: 'Whether the set is complete (default true).' },
+            },
+          },
+        },
+        setCount: { type: 'integer', minimum: 1, maximum: 30, description: 'Shorthand: number of sets completed with uniform weight/reps (e.g. 3).' },
+        weight: { type: ['number', 'string'], description: 'Shorthand: uniform weight in kg for all logged sets.' },
+        reps: { type: ['number', 'string'], description: 'Shorthand: uniform reps for all logged sets (omit to keep planned reps).' },
+        completeAll: { type: 'boolean', description: 'Set true to mark all planned sets of this exercise complete as planned.' },
+        addIfMissing: { type: 'boolean', description: 'If true (default), adds the exercise to this workout session when not in today’s split.' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  },
+  {
+    name: 'finish_workout',
+    description: 'Finish the active workout, save it to Repday History & Progress (updating all-time/weekly/monthly totals and split progressive-overload targets), and clear the active session. Pass discard: true to cancel without saving.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        discard: { type: 'boolean', description: 'If true, discard the active workout without saving it to history.' },
+        durationMinutes: { type: 'number', minimum: 1, maximum: 600, description: 'Optional workout duration in minutes (defaults to elapsed time since start_workout).' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+  },
+  {
     name: 'set_today_rest_day',
     description: 'Mark today as a rest day (true) or restore today’s scheduled workout (false) without changing the recurring weekly plan.',
     inputSchema: {
@@ -1059,7 +1692,7 @@ export const MCP_RESOURCES = [
 
 async function runTool(uid: string, name: string, args: unknown, warmAuth: boolean) {
   switch (name) {
-    case 'get_today_workout': return getTodayWorkoutTool(uid);
+    case 'get_today_workout': return getTodayWorkoutTool(uid, args);
     case 'get_training_summary': return getTrainingSummary(uid);
     case 'list_splits': return listSplitsTool(uid);
     case 'get_recent_workouts': return getRecentWorkoutsTool(uid, args, warmAuth);
@@ -1070,6 +1703,10 @@ async function runTool(uid: string, name: string, args: unknown, warmAuth: boole
     case 'update_split_targets': return updateSplitTargetsTool(uid, args);
     case 'set_weekly_plan': return setWeeklyPlanTool(uid, args);
     case 'swap_today_and_tomorrow': return swapTodayAndTomorrowTool(uid);
+    case 'start_workout': return startWorkoutTool(uid, args, warmAuth);
+    case 'get_active_workout': return getActiveWorkoutTool(uid);
+    case 'log_workout_sets': return logWorkoutSetsTool(uid, args);
+    case 'finish_workout': return finishWorkoutTool(uid, args, warmAuth);
     case 'set_today_rest_day': return setTodayRestDayTool(uid, args);
     default: throw new ServerError(404, `Unknown MCP tool: ${name}`);
   }
@@ -1104,7 +1741,7 @@ export async function handleMcpRpc(uid: string, rpc: JsonRpcRequest, options: { 
               tools: { listChanged: false },
               resources: { listChanged: false },
             },
-            instructions: 'Repday workout tracker MCP server. All stored weights are in kilograms (kg); check the user’s weightUnit when presenting values. Prefer get_today_workout for today’s split and exercises (only 2 reads) over list_splits, and use nameFilter on get_recent_workouts when filtering by split name.',
+            instructions: 'Repday workout tracker MCP server. All stored weights are in kilograms (kg); check the user’s weightUnit when presenting values. Prefer get_today_workout (only 2 reads; accepts dayOffset 0 for today, 1 for tomorrow, -7..7) for checking any day’s split and exercises instead of list_splits, and use nameFilter on get_recent_workouts when filtering by split name. For live chat-based workout tracking, use start_workout → log_workout_sets (supports shorthand like setCount + weight while keeping planned reps) → get_active_workout → finish_workout.',
           },
         };
       }

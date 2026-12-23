@@ -55,6 +55,12 @@ async function mcpFixture(options: { premium?: boolean; manual?: boolean } = {})
     }
     if (url.hostname === 'firestore.googleapis.com') {
       if (url.pathname.endsWith(':commit')) {
+        for (const w of body.writes) {
+          const key = decodeURIComponent((w.update?.name || w.delete).split('/documents/')[1]);
+          if (w.currentDocument?.exists === false && records.has(key)) {
+            return Response.json({ error: { status: 'ALREADY_EXISTS' } }, { status: 409 });
+          }
+        }
         return Response.json({
           writeResults: body.writes.map((w: any) => {
             const key = decodeURIComponent((w.update?.name || w.delete).split('/documents/')[1]);
@@ -62,12 +68,32 @@ async function mcpFixture(options: { premium?: boolean; manual?: boolean } = {})
               records.delete(key);
             } else {
               const prev = records.get(key) || {};
-              const next = w.updateMask ? { ...prev, ...w.update.fields } : { ...w.update.fields };
+              let next: Record<string, any>;
+              if (w.updateMask?.fieldPaths?.some((p: string) => p.includes('.'))) {
+                next = { ...prev };
+                for (const [topKey, topVal] of Object.entries(w.update.fields || {})) {
+                  if ((topVal as any)?.mapValue?.fields && prev[topKey]?.mapValue?.fields) {
+                    next[topKey] = { mapValue: { fields: { ...prev[topKey].mapValue.fields, ...(topVal as any).mapValue.fields } } };
+                  } else {
+                    next[topKey] = topVal;
+                  }
+                }
+              } else {
+                next = w.updateMask ? { ...prev, ...w.update.fields } : { ...w.update.fields };
+              }
               if (Array.isArray(w.updateTransforms)) {
                 for (const transform of w.updateTransforms) {
-                  if (transform.increment?.integerValue) {
-                    const oldVal = Number(next[transform.fieldPath]?.integerValue || 0);
-                    next[transform.fieldPath] = { integerValue: String(oldVal + Number(transform.increment.integerValue)) };
+                  const inc = transform.increment?.integerValue !== undefined
+                    ? Number(transform.increment.integerValue)
+                    : transform.increment?.doubleValue !== undefined
+                      ? Number(transform.increment.doubleValue)
+                      : null;
+                  if (inc !== null) {
+                    const oldVal = Number(next[transform.fieldPath]?.integerValue ?? next[transform.fieldPath]?.doubleValue ?? 0);
+                    const sum = oldVal + inc;
+                    next[transform.fieldPath] = Number.isInteger(sum)
+                      ? { integerValue: String(sum) }
+                      : { doubleValue: sum };
                   }
                 }
               }
@@ -370,21 +396,49 @@ test('MCP protocol handshake, read tools, resources, and split/schedule writes s
   const notifRes = await mcpRoute.POST(f.mcpReq(token, { jsonrpc: '2.0', method: 'notifications/initialized' }));
   assert.equal(notifRes.status, 202);
 
-  // tools/list returns all 12 tools
+  // tools/list returns all 16 tools
   f.resetCalls();
   const toolsJson = await (await mcpRoute.POST(f.mcpReq(token, { jsonrpc: '2.0', id: 2, method: 'tools/list' }))).json();
-  assert.equal(toolsJson.result.tools.length, 12);
+  assert.equal(toolsJson.result.tools.length, 16);
 
-  // Warm get_today_workout uses only 2 Firestore doc reads (settings + today's split) and 0 auth reads!
+  // Warm get_today_workout uses only 2 Firestore doc reads (settings + that day's split) and 0 auth reads!
   f.resetCalls();
   const todayRes = await mcpRoute.POST(f.mcpReq(token, { jsonrpc: '2.0', id: 21, method: 'tools/call', params: { name: 'get_today_workout', arguments: {} } }));
   assert.equal(todayRes.status, 200);
   const todayData = (await todayRes.json()).result.structuredContent;
   assert.equal(todayData.isRestDay, false);
+  assert.equal(todayData.dayOffset, 0);
   assert.equal(todayData.split.name, 'Pull A');
   assert.equal(todayData.split.moves.length, 1);
   assert.equal(f.firestoreReads(), 2);
   assert.ok(f.calls() <= 10);
+
+  // dayOffset: 1 fetches tomorrow's workout in 2 reads (respecting scheduleOverrides too)
+  const { restDayKey, shiftDayKey } = f.load('lib/restDays');
+  const tomorrowKey = shiftDayKey(restDayKey(Date.now(), 'Asia/Kolkata'), 1);
+  const currentSettings = f.getDoc('users/owner/settings/main');
+  f.setDoc('users/owner/settings/main', { ...currentSettings, scheduleOverrides: { [tomorrowKey]: 'push-a' } });
+  f.resetCalls();
+  const tomorrowRes = await mcpRoute.POST(f.mcpReq(token, { jsonrpc: '2.0', id: 22, method: 'tools/call', params: { name: 'get_today_workout', arguments: { dayOffset: 1 } } }));
+  assert.equal(tomorrowRes.status, 200);
+  const tomorrowData = (await tomorrowRes.json()).result.structuredContent;
+  assert.equal(tomorrowData.date, tomorrowKey);
+  assert.equal(tomorrowData.dayOffset, 1);
+  assert.equal(tomorrowData.isRestDay, false);
+  assert.equal(tomorrowData.split.name, 'Push A');
+  assert.equal(tomorrowData.split.moves[0].sets[0].weightKg, 65);
+  assert.equal(f.firestoreReads(), 2);
+  assert.ok(f.calls() <= 10);
+
+  // Rest day override uses only 1 Firestore read (settings/main only)
+  f.setDoc('users/owner/settings/main', { ...currentSettings, scheduleOverrides: { [tomorrowKey]: null } });
+  f.resetCalls();
+  const tomorrowRestRes = await mcpRoute.POST(f.mcpReq(token, { jsonrpc: '2.0', id: 23, method: 'tools/call', params: { name: 'get_today_workout', arguments: { dayOffset: 1 } } }));
+  const tomorrowRestData = (await tomorrowRestRes.json()).result.structuredContent;
+  assert.equal(tomorrowRestData.isRestDay, true);
+  assert.equal(tomorrowRestData.split, null);
+  assert.equal(f.firestoreReads(), 1);
+  f.setDoc('users/owner/settings/main', { ...currentSettings, scheduleOverrides: {} });
 
   // list_splits merges Firestore setTargets (65 kg on set 1)
   f.resetCalls();
@@ -465,4 +519,124 @@ test('MCP protocol handshake, read tools, resources, and split/schedule writes s
   const resJson = await resRead.json();
   assert.equal(resJson.result.contents[0].uri, 'repday://summary');
   assert.ok(f.calls() <= 10);
+});
+
+test('chat-first live workout flow: start_workout -> log_workout_sets -> get_active_workout -> finish_workout', async () => {
+  const f = await mcpFixture({ premium: true });
+  const tokenRoute = f.load('app/api/mcp/token+api');
+  const mcpRoute = f.load('app/api/mcp+api');
+  const { token } = await (await tokenRoute.POST(f.authReq('POST', {}))).json();
+
+  // Warm auth cache once with ping (just like initialize in real MCP sessions).
+  f.resetCalls();
+  const pingRes = await mcpRoute.POST(f.mcpReq(token, { jsonrpc: '2.0', id: 0, method: 'ping' }));
+  assert.equal(pingRes.status, 200);
+
+  // 1. Start today's workout -> 2 Firestore reads (settings + today's split) + 1 write
+  f.resetCalls();
+  const startRes = await mcpRoute.POST(f.mcpReq(token, {
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'start_workout', arguments: {} },
+  }));
+  assert.equal(startRes.status, 200);
+  const startData = (await startRes.json()).result.structuredContent;
+  assert.equal(startData.active, true);
+  assert.equal(startData.alreadyActive, false);
+  assert.equal(startData.name, 'Pull A');
+  assert.equal(startData.exercises[0].name, 'Lever T Bar Row');
+  assert.equal(f.firestoreReads(), 2);
+  assert.ok(f.calls() <= 10);
+
+  // Calling start_workout again returns alreadyActive: true without overwriting
+  f.resetCalls();
+  const dupStart = await (await mcpRoute.POST(f.mcpReq(token, {
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'start_workout', arguments: {} },
+  }))).json();
+  assert.equal(dupStart.result.structuredContent.alreadyActive, true);
+  assert.ok(f.calls() <= 10);
+
+  // 2. Log "3 sets of t-bars at 30kg each" -> fuzzy matches "Lever T Bar Row", keeps planned 10 reps -> 1 read + 1 write
+  f.resetCalls();
+  const logRes = await mcpRoute.POST(f.mcpReq(token, {
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'log_workout_sets', arguments: { exerciseName: 't-bars', setCount: 3, weight: 30 } },
+  }));
+  assert.equal(logRes.status, 200);
+  const logData = (await logRes.json()).result.structuredContent;
+  assert.equal(logData.loggedExercise, 'Lever T Bar Row');
+  assert.equal(logData.addedNewExercise, false);
+  assert.equal(logData.completedSets, 3);
+  assert.equal(logData.volumeKg, 900);
+  assert.equal(logData.exercises[0].sets.length, 3);
+  assert.deepEqual(logData.exercises[0].sets.map((s: any) => [s.weightKg, s.reps, s.done]), [
+    [30, 10, true],
+    [30, 10, true],
+    [30, 10, true],
+  ]);
+  assert.equal(f.firestoreReads(), 1);
+  assert.ok(f.calls() <= 10);
+
+  // 3. Check active workout -> 1 Firestore read, 0 writes
+  f.resetCalls();
+  const activeRes = await (await mcpRoute.POST(f.mcpReq(token, {
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'tools/call',
+    params: { name: 'get_active_workout', arguments: {} },
+  }))).json();
+  assert.equal(activeRes.result.structuredContent.completedSets, 3);
+  assert.equal(f.firestoreReads(), 1);
+
+  // 4. Finish workout -> 2 reads + 1 atomic batch saving history, aggregates, setTargets, and deleting active doc
+  const prevRevision = f.getDoc('users/owner/settings/main')?.splitsRevision ?? 0;
+  f.resetCalls();
+  const finishRes = await mcpRoute.POST(f.mcpReq(token, {
+    jsonrpc: '2.0',
+    id: 5,
+    method: 'tools/call',
+    params: { name: 'finish_workout', arguments: { durationMinutes: 45 } },
+  }));
+  assert.equal(finishRes.status, 200);
+  const finishData = (await finishRes.json()).result.structuredContent;
+  assert.equal(finishData.saved, true);
+  assert.equal(finishData.volumeKg, 900);
+  assert.equal(finishData.completedSets, 3);
+  assert.equal(finishData.durationMinutes, 45);
+  assert.equal(finishData.updatedSplitTargetsCount, 3);
+  assert.equal(f.firestoreReads(), 2);
+  assert.ok(f.calls() <= 10);
+
+  // Verify Firestore state: history saved, active deleted, aggregates incremented, split setTargets updated & revision bumped
+  assert.ok(f.getDoc(`users/owner/history/${finishData.workoutId}`));
+  assert.equal(f.getDoc('users/owner/activeWorkouts/current'), null);
+  const settingsAfter = f.getDoc('users/owner/settings/main');
+  assert.equal(settingsAfter?.allTimeWeight, 50900);
+  assert.equal(settingsAfter?.allTimeWorkouts, 21);
+  assert.equal(settingsAfter?.allTimeSets, 303);
+  assert.equal(settingsAfter?.splitsRevision, prevRevision + 1);
+  const pullAfter = f.getDoc('users/owner/splits/pull-a');
+  assert.equal(pullAfter?.setTargets?.row_set_0?.weight, '30');
+  assert.equal(pullAfter?.setTargets?.row_set_2?.weight, '30');
+
+  // 5. Start & discard flow cleanly deletes activeWorkouts/current without saving history
+  f.resetCalls();
+  await mcpRoute.POST(f.mcpReq(token, { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'start_workout', arguments: {} } }));
+  assert.ok(f.getDoc('users/owner/activeWorkouts/current'));
+  f.resetCalls();
+  const discardRes = await (await mcpRoute.POST(f.mcpReq(token, {
+    jsonrpc: '2.0',
+    id: 7,
+    method: 'tools/call',
+    params: { name: 'finish_workout', arguments: { discard: true } },
+  }))).json();
+  assert.equal(discardRes.result.structuredContent.discarded, true);
+  assert.equal(f.getDoc('users/owner/activeWorkouts/current'), null);
+  assert.equal(f.firestoreReads(), 1);
 });

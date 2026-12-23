@@ -12,7 +12,7 @@ If you’ve built a basic local MCP server before, you’re used to a Node.js sc
 flowchart LR
     A[AI Agent\nAntigravity / Claude / Cursor] -->|POST /api/mcp\nBearer rpd_mcp_...| B[app/api/mcp+api.ts]
     B --> C[lib/server/mcpAuth.ts\nSHA-256 hash lookup\nPlus check + Redis rate limit]
-    C --> D[lib/server/mcpServer.ts\nJSON-RPC 2.0 Streamable HTTP\n12 tools + 2 resources]
+    C --> D[lib/server/mcpServer.ts\nJSON-RPC 2.0 Streamable HTTP\n16 tools + 2 resources]
     D --> E[(Firestore REST\nusers/uid/...)]
     U[Repday Profile UI\nMcpAccessCard.tsx] -->|Firebase ID Token\nGET/POST/DELETE /api/mcp/token| F[app/api/mcp/token+api.ts]
     F --> C
@@ -67,7 +67,7 @@ A common trap when deploying MCP to Cloudflare Workers / Expo EAS Hosting is imp
 | `initialize` | Negotiated `protocolVersion` (`2025-03-26`), `serverInfo` (`repday`), `capabilities` (`tools`, `resources`), and brief `instructions` telling the agent weights are stored in `kg`. |
 | `notifications/*` | Returns `null` → route responds with HTTP `202 Accepted` (empty body, per spec). |
 | `ping` | Empty `{}` result. |
-| `tools/list` | All 11 tool definitions with JSON Schema `inputSchema` and `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`). |
+| `tools/list` | All 16 tool definitions with JSON Schema `inputSchema` and `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`). |
 | `tools/call` | Validates arguments with **Zod**, runs the tool scoped strictly to the authenticated `uid`, and returns both `content: [{ type: 'text', text }]` and `structuredContent`. Validation or domain errors return `isError: true` cleanly instead of crashing the session. |
 | `resources/list` & `resources/read` | Exposes `repday://summary` and `repday://splits` as JSON resources. |
 
@@ -79,7 +79,7 @@ A common trap when deploying MCP to Cloudflare Workers / Expo EAS Hosting is imp
 
 ---
 
-## Step 4: Wire the 11 Tools Safely Into Repday’s Real Data Model
+## Step 4: Wire the 16 Tools Safely Into Repday’s Real Data Model
 
 **File:** `lib/server/mcpServer.ts`
 
@@ -94,10 +94,11 @@ Repday clients cache splits locally and only re-download them when `users/{uid}/
 - **Fix:** Because MCP is **Plus-only** (unlimited splits already verified by `requirePremium(uid)`), `commitSplitWithRevision()` writes the updated split (with `setTargets: {}` cleared) **and** atomically increments `splitsRevision` + updates `splitsMutationId` on `settings/main` in **one single `commitWrites` call**.
 - **Result:** Every single read and write tool stays at **6–9 subrequests worst-case cold** (and 3–6 warm), and connected Repday devices with Live Sync pick up agent edits instantly.
 
-### Summary of the 12 exposed tools
-- **Read (7):** `get_today_workout` (**only 2 Firestore reads** — `settings/main` + today’s 1 split doc), `get_training_summary`, `list_splits`, `get_recent_workouts` (default `7`, max `30`, supports `nameFilter` like `"Pull"`), `get_exercise_progression` (default `20`, max `30`, Epley est. 1RM + PR), `get_personal_bests` (default `20`, max `30`, reuses `lib/personalBests.ts`), `search_exercises` (0 DB reads, searches `data/exercises.ts`).
-- **2-minute Redis history cache:** Recent history (`repday:mcp:history:v1:{uid}`, up to 30 sessions + `timeZone`/`weightUnit`) is cached for 120 seconds so follow-up calls to `get_recent_workouts`, `get_exercise_progression`, and `get_personal_bests` cost **0 Firestore reads**.
-- **Write (5):** `upsert_split`, `update_split_targets`, `set_weekly_plan` (accepts weekday names like `"Thursday"` and either split IDs or split names), `swap_today_and_tomorrow` (reuses `swapAdjacentScheduleOverrides`), `set_today_rest_day`.
+### Summary of the 16 exposed tools
+- **Read (8):** `get_today_workout` (**only 2 Firestore reads** — `settings/main` + that day’s 1 split doc, or **1 read** on a rest day; supports `dayOffset` `-7..7`, e.g. `0` = today, `1` = tomorrow), `get_active_workout` (**1 read**), `get_training_summary`, `list_splits`, `get_recent_workouts` (default `7`, max `30`, supports `nameFilter` like `"Pull"`), `get_exercise_progression` (default `20`, max `30`, Epley est. 1RM + PR), `get_personal_bests` (default `20`, max `30`, reuses `lib/personalBests.ts`), `search_exercises` (0 DB reads, searches `data/exercises.ts`).
+- **2-minute Redis history cache:** Recent history (`repday:mcp:history:v1:{uid}`, up to 30 sessions + `timeZone`/`weightUnit`) is cached for 120 seconds so follow-up calls to `get_recent_workouts`, `get_exercise_progression`, and `get_personal_bests` cost **0 Firestore reads** (and automatically invalidates when `finish_workout` saves a new session).
+- **Live Chat Workout Tracking (3 writes + `get_active_workout`):** `start_workout` (**2 reads + 1 write** to `users/{uid}/activeWorkouts/current`), `log_workout_sets` (**1 read + 1 write**, fuzzy-matches exercise names like `"t-bars"` → `"Lever T Bar Row"`, supports `setCount + weight` shorthand keeping planned reps, per-set updates, `completeAll`, or adding a session-only exercise), `finish_workout` (**2 reads + 1 atomic batch** writing `history/{id}`, updating `allTime`/`currentWeek`/`currentMonth` totals, merging `setTargets` + bumping `splitsRevision`, and deleting `activeWorkouts/current`; also supports `discard: true`).
+- **Split & Schedule Writes (5):** `upsert_split`, `update_split_targets`, `set_weekly_plan` (accepts weekday names like `"Thursday"` and either split IDs or split names), `swap_today_and_tomorrow` (reuses `swapAdjacentScheduleOverrides`), `set_today_rest_day`.
 
 ---
 
