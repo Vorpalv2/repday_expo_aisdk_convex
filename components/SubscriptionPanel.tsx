@@ -80,6 +80,7 @@ export function SubscriptionPanel({status,palette:_palette,onChange,onRefresh,on
    <Benefit label="Unlimited workout splits"/>
    <Benefit label="Live cross-device sync"/>
    <Benefit label="Custom training plan builder"/>
+   <Benefit label="Hosted MCP for AI agents"/>
   </View>
 
   <View style={{padding:13,borderRadius:17,backgroundColor:'rgba(232,189,87,.09)',borderWidth:1,borderColor:MEMBERSHIP_COLORS.line,flexDirection:'row',alignItems:'center',gap:11}}>

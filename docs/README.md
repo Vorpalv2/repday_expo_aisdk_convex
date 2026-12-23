@@ -55,6 +55,7 @@ The documentation is grouped by the kind of decision or workflow it describes.
 ## Product and implementation guides
 
 - [Training plan builder](guides/training-plan-builder.md)
+- [Hosted Remote MCP server](guides/hosted-mcp.md)
 
 ## Incident reports and follow-ups
 

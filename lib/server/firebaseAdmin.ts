@@ -99,6 +99,21 @@ export async function listDocuments(parent: string, collectionId: string, transa
   const data = await request(`${root()}${parent ? '/'+escapedPath(parent) : ''}:runQuery`, { structuredQuery: { from: [{ collectionId }], limit: 1000 }, ...(transaction ? { transaction } : {}) });
   return (data as { document?: Document }[]).flatMap(row => row.document ? [{ id: row.document.name.split('/').at(-1)!, data: decodeDocument(row.document)! }] : []);
 }
+export async function queryDocuments(
+  parent: string,
+  collectionId: string,
+  options: { orderByField?: string; direction?: 'ASCENDING' | 'DESCENDING'; limit?: number } = {},
+) {
+  const structuredQuery: Record<string, unknown> = {
+    from: [{ collectionId }],
+    limit: Math.max(1, Math.min(1000, options.limit ?? 50)),
+  };
+  if (options.orderByField) {
+    structuredQuery.orderBy = [{ field: { fieldPath: options.orderByField }, direction: options.direction ?? 'DESCENDING' }];
+  }
+  const data = await request(`${root()}${parent ? '/' + escapedPath(parent) : ''}:runQuery`, { structuredQuery });
+  return (data as { document?: Document }[]).flatMap(row => row.document ? [{ id: row.document.name.split('/').at(-1)!, data: decodeDocument(row.document)! }] : []);
+}
 export const documentWrite = (path: string, value: Record<string, unknown>, merge = false) => ({ update: { name: documentName(path), fields: encodeFields(value) }, ...(merge ? { updateMask: { fieldPaths: Object.keys(value) } } : {}) });
 export const conditionalDocumentWrite=(path:string,value:Record<string,unknown>,version:string|null,merge=false)=>({...documentWrite(path,value,merge),currentDocument:version?{updateTime:version}:{exists:false}});
 export const documentDelete = (path: string) => ({ delete: documentName(path) });
