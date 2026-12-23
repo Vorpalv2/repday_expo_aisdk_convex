@@ -969,6 +969,18 @@ function formatActiveWorkout(active: ActiveMcpWorkout, extra: Record<string, unk
     };
   });
 
+  const formattedExerciseList = exercises.map((exercise, index) => {
+    const status = exercise.allDone ? '[x]' : exercise.completedSets > 0 ? `[${exercise.completedSets}/${exercise.totalSets}]` : '[ ]';
+    const first = exercise.sets[0];
+    const uniform = first && exercise.sets.every(set => set.weightDisplay === first.weightDisplay && set.reps === first.reps);
+    const prescription = !exercise.sets.length
+      ? 'No sets'
+      : uniform
+        ? `${exercise.sets.length} ${exercise.sets.length === 1 ? 'set' : 'sets'} × ${first.reps} reps @ ${first.weightDisplay} ${unit}`
+        : `${exercise.sets.length} sets: ${exercise.sets.map(set => `${set.weightDisplay} ${unit} × ${set.reps}`).join(', ')}`;
+    return `${index + 1}. ${status} ${exercise.name} — ${prescription}`;
+  }).join('\n');
+
   return {
     active: true,
     workoutId: active.id,
@@ -985,6 +997,7 @@ function formatActiveWorkout(active: ActiveMcpWorkout, extra: Record<string, unk
     totalExercises: active.session.moves.length,
     volumeKg: Math.round(volumeKg),
     volumeDisplay: displayWeightNumber(volumeKg, unit),
+    formattedExerciseList,
     exercises,
     ...extra,
   };
@@ -1097,7 +1110,10 @@ async function startWorkoutTool(uid: string, rawArgs: unknown, warmAuth: boolean
     throw error;
   }
 
-  return formatActiveWorkout(activeDoc, { alreadyActive: false });
+  return formatActiveWorkout(activeDoc, {
+    alreadyActive: false,
+    presentationHint: 'Show the full numbered list of all exercises from formattedExerciseList in one clear list upfront rather than giving them one by one.',
+  });
 }
 
 async function getActiveWorkoutTool(uid: string) {
@@ -1410,6 +1426,70 @@ async function finishWorkoutTool(uid: string, rawArgs: unknown, warmAuth: boolea
   };
 }
 
+const deleteWorkoutInput = z.object({
+  workoutId: z.string().min(1).max(200),
+});
+
+async function deleteWorkoutTool(uid: string, rawArgs: unknown, warmAuth: boolean) {
+  const { workoutId } = deleteWorkoutInput.parse(rawArgs ?? {});
+  const historyPath = `users/${uid}/history/${encodeURIComponent(workoutId)}`;
+  const [existing, settings] = await Promise.all([readDocument(historyPath), loadSettings(uid)]);
+  const record = existing?.data as WorkoutRecord | undefined;
+  if (!record || typeof record.startedAt !== 'number') {
+    throw new ServerError(404, `Workout not found in history: ${workoutId}`);
+  }
+
+  const now = Date.now();
+  const timeZone = settings.timeZone || 'Asia/Kolkata';
+  const volume = Number(record.volume) || 0;
+  const sets = Number(record.sets) || 0;
+  const writes: unknown[] = [documentDelete(historyPath)];
+
+  if (typeof settings.allTimeWeight === 'number') {
+    const workoutWeekKey = restDayKey(activityWeek(record.startedAt, timeZone, 0).start, timeZone);
+    const workoutMonthKey = restDayKey(record.startedAt, timeZone).slice(0, 7);
+    const currentWeekKey = restDayKey(activityWeek(now, timeZone, 0).start, timeZone);
+    const currentMonthKey = restDayKey(now, timeZone).slice(0, 7);
+    const clampSub = (amount: number, current: unknown) => -Math.min(Math.max(0, amount), Math.max(0, Number(current) || 0));
+
+    const transforms: Array<{ fieldPath: string; increment: Record<string, unknown> }> = [
+      { fieldPath: 'allTimeWeight', increment: firestoreIncrement(clampSub(volume, settings.allTimeWeight)) },
+      { fieldPath: 'allTimeWorkouts', increment: firestoreIncrement(clampSub(1, settings.allTimeWorkouts)) },
+      { fieldPath: 'allTimeSets', increment: firestoreIncrement(clampSub(sets, settings.allTimeSets)) },
+    ];
+    if (workoutWeekKey === currentWeekKey && settings.currentWeekKey === currentWeekKey) {
+      transforms.push(
+        { fieldPath: 'currentWeekWeight', increment: firestoreIncrement(clampSub(volume, settings.currentWeekWeight)) },
+        { fieldPath: 'currentWeekWorkouts', increment: firestoreIncrement(clampSub(1, settings.currentWeekWorkouts)) },
+        { fieldPath: 'currentWeekSets', increment: firestoreIncrement(clampSub(sets, settings.currentWeekSets)) },
+      );
+    }
+    if (workoutMonthKey === currentMonthKey && settings.currentMonthKey === currentMonthKey) {
+      transforms.push(
+        { fieldPath: 'currentMonthWeight', increment: firestoreIncrement(clampSub(volume, settings.currentMonthWeight)) },
+        { fieldPath: 'currentMonthWorkouts', increment: firestoreIncrement(clampSub(1, settings.currentMonthWorkouts)) },
+        { fieldPath: 'currentMonthSets', increment: firestoreIncrement(clampSub(sets, settings.currentMonthSets)) },
+      );
+    }
+
+    const settingsWrite: Record<string, unknown> = documentWrite(`users/${uid}/settings/main`, { updatedAt: now }, true);
+    settingsWrite.updateTransforms = transforms;
+    writes.push(settingsWrite);
+  }
+
+  await commitWrites(writes);
+  if (warmAuth) await invalidateHistoryCache(uid);
+
+  return {
+    deleted: true,
+    workoutId,
+    name: record.name,
+    date: restDayKey(record.startedAt, timeZone),
+    removedVolumeKg: Math.round(volume),
+    removedSets: sets,
+  };
+}
+
 export const MCP_TOOLS = [
   {
     name: 'get_today_workout',
@@ -1597,7 +1677,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'start_workout',
-    description: 'Start a live workout session in Repday (defaults to today’s scheduled split) and return all exercises and target weights/reps so the user can log sets via chat. Only 2 DB reads + 1 write.',
+    description: 'Start a live workout session in Repday (defaults to today’s scheduled split) and return the complete exercise list with target weights/reps. Always display the full numbered list of all exercises in today’s split upfront (do not give them one by one) so the user can see their whole workout before logging sets. Only 2 DB reads + 1 write.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1663,6 +1743,19 @@ export const MCP_TOOLS = [
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
   },
   {
+    name: 'delete_workout',
+    description: 'Permanently delete a completed workout session from Repday history by workoutId (from get_recent_workouts or finish_workout) and subtract its volume, sets, and count from all-time/weekly/monthly totals. Only 2 DB reads + 1 atomic write.',
+    inputSchema: {
+      type: 'object',
+      required: ['workoutId'],
+      properties: {
+        workoutId: { type: 'string', description: 'Exact ID of the completed workout session to delete (from get_recent_workouts or finish_workout).' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+  },
+  {
     name: 'set_today_rest_day',
     description: 'Mark today as a rest day (true) or restore today’s scheduled workout (false) without changing the recurring weekly plan.',
     inputSchema: {
@@ -1707,6 +1800,7 @@ async function runTool(uid: string, name: string, args: unknown, warmAuth: boole
     case 'get_active_workout': return getActiveWorkoutTool(uid);
     case 'log_workout_sets': return logWorkoutSetsTool(uid, args);
     case 'finish_workout': return finishWorkoutTool(uid, args, warmAuth);
+    case 'delete_workout': return deleteWorkoutTool(uid, args, warmAuth);
     case 'set_today_rest_day': return setTodayRestDayTool(uid, args);
     default: throw new ServerError(404, `Unknown MCP tool: ${name}`);
   }
@@ -1741,7 +1835,7 @@ export async function handleMcpRpc(uid: string, rpc: JsonRpcRequest, options: { 
               tools: { listChanged: false },
               resources: { listChanged: false },
             },
-            instructions: 'Repday workout tracker MCP server. All stored weights are in kilograms (kg); check the user’s weightUnit when presenting values. Prefer get_today_workout (only 2 reads; accepts dayOffset 0 for today, 1 for tomorrow, -7..7) for checking any day’s split and exercises instead of list_splits, and use nameFilter on get_recent_workouts when filtering by split name. For live chat-based workout tracking, use start_workout → log_workout_sets (supports shorthand like setCount + weight while keeping planned reps) → get_active_workout → finish_workout.',
+            instructions: 'Repday workout tracker MCP server. All stored weights are in kilograms (kg); check the user’s weightUnit when presenting values. Prefer get_today_workout (only 2 reads; accepts dayOffset 0 for today, 1 for tomorrow, -7..7) for checking any day’s split and exercises instead of list_splits, and use nameFilter on get_recent_workouts when filtering by split name. For live chat-based workout tracking, use start_workout → log_workout_sets (supports shorthand like setCount + weight while keeping planned reps) → get_active_workout → finish_workout. When start_workout returns, always show the user the full numbered list of all exercises in today’s split upfront (using formattedExerciseList) instead of feeding exercises one by one.',
           },
         };
       }

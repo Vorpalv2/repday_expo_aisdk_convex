@@ -396,10 +396,10 @@ test('MCP protocol handshake, read tools, resources, and split/schedule writes s
   const notifRes = await mcpRoute.POST(f.mcpReq(token, { jsonrpc: '2.0', method: 'notifications/initialized' }));
   assert.equal(notifRes.status, 202);
 
-  // tools/list returns all 16 tools
+  // tools/list returns all 17 tools
   f.resetCalls();
   const toolsJson = await (await mcpRoute.POST(f.mcpReq(token, { jsonrpc: '2.0', id: 2, method: 'tools/list' }))).json();
-  assert.equal(toolsJson.result.tools.length, 16);
+  assert.equal(toolsJson.result.tools.length, 17);
 
   // Warm get_today_workout uses only 2 Firestore doc reads (settings + that day's split) and 0 auth reads!
   f.resetCalls();
@@ -546,6 +546,8 @@ test('chat-first live workout flow: start_workout -> log_workout_sets -> get_act
   assert.equal(startData.alreadyActive, false);
   assert.equal(startData.name, 'Pull A');
   assert.equal(startData.exercises[0].name, 'Lever T Bar Row');
+  assert.match(startData.formattedExerciseList, /1\. \[ \] Lever T Bar Row — 1 set × 10 reps @ 27\.5 kg/);
+  assert.ok(typeof startData.presentationHint === 'string' && startData.presentationHint.includes('full numbered list'));
   assert.equal(f.firestoreReads(), 2);
   assert.ok(f.calls() <= 10);
 
@@ -624,6 +626,30 @@ test('chat-first live workout flow: start_workout -> log_workout_sets -> get_act
   const pullAfter = f.getDoc('users/owner/splits/pull-a');
   assert.equal(pullAfter?.setTargets?.row_set_0?.weight, '30');
   assert.equal(pullAfter?.setTargets?.row_set_2?.weight, '30');
+
+  // 4b. Delete that completed workout from history -> 2 reads + 1 atomic batch, restores aggregates!
+  f.resetCalls();
+  const delRes = await mcpRoute.POST(f.mcpReq(token, {
+    jsonrpc: '2.0',
+    id: 51,
+    method: 'tools/call',
+    params: { name: 'delete_workout', arguments: { workoutId: finishData.workoutId } },
+  }));
+  assert.equal(delRes.status, 200);
+  const delData = (await delRes.json()).result.structuredContent;
+  assert.equal(delData.deleted, true);
+  assert.equal(delData.removedVolumeKg, 900);
+  assert.equal(delData.removedSets, 3);
+  assert.equal(f.firestoreReads(), 2);
+  assert.ok(f.calls() <= 10);
+  assert.equal(f.getDoc(`users/owner/history/${finishData.workoutId}`), null);
+  const settingsRestored = f.getDoc('users/owner/settings/main');
+  assert.equal(settingsRestored?.allTimeWeight, 50000);
+  assert.equal(settingsRestored?.allTimeWorkouts, 20);
+  assert.equal(settingsRestored?.allTimeSets, 300);
+  assert.equal(settingsRestored?.currentWeekWeight, 0);
+  assert.equal(settingsRestored?.currentWeekWorkouts, 0);
+  assert.equal(settingsRestored?.currentWeekSets, 0);
 
   // 5. Start & discard flow cleanly deletes activeWorkouts/current without saving history
   f.resetCalls();
