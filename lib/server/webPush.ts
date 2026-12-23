@@ -166,6 +166,16 @@ export async function verifyPushDelivery(request: Request, body: string) {
   } catch { return false; }
 }
 
+async function deliverPushRequest(endpoint: string, payload: Awaited<ReturnType<typeof buildPushPayload>>) {
+  // Endpoints are allowlisted above; use redirect: 'manual' (supported on all
+  // Cloudflare Workers compatibility dates) and reject any 3xx redirect.
+  const response = await fetch(endpoint, { ...payload, redirect: 'manual', signal: AbortSignal.timeout(8000) });
+  if (response.status >= 300 && response.status < 400) {
+    throw new Error(`Push service returned an unexpected redirect (${response.status}).`);
+  }
+  return response;
+}
+
 export async function sendRestPush(subscription: z.infer<typeof subscriptionSchema>, delivery: Delivery) {
   const config = pushConfig();
   if (!config) throw new Error('Push is not configured.');
@@ -174,8 +184,7 @@ export async function sendRestPush(subscription: z.infer<typeof subscriptionSche
       title: 'Rest complete', body: 'Time for your next set.', url: '/' }),
     options: { ttl: ALERT_TTL_SECONDS, urgency: 'high', topic: 'repday-rest' },
   }, subscription, { subject: config.subject, publicKey: config.publicKey, privateKey: config.privateKey });
-  // Endpoints are allowlisted above; never follow redirects into an arbitrary network.
-  return fetch(subscription.endpoint, { ...payload, redirect: 'error', signal: AbortSignal.timeout(8000) });
+  return deliverPushRequest(subscription.endpoint, payload);
 }
 
 export async function sendTestPush(subscription: z.infer<typeof subscriptionSchema>) {
@@ -190,5 +199,5 @@ export async function sendTestPush(subscription: z.infer<typeof subscriptionSche
     }),
     options: { ttl: ALERT_TTL_SECONDS, urgency: 'high', topic: 'repday-rest-test' },
   }, subscription, { subject: config.subject, publicKey: config.publicKey, privateKey: config.privateKey });
-  return fetch(subscription.endpoint, { ...payload, redirect: 'error', signal: AbortSignal.timeout(8000) });
+  return deliverPushRequest(subscription.endpoint, payload);
 }

@@ -49,7 +49,8 @@ export async function POST(request: Request) {
     }
     return Response.json({ ok: true, status: response.status });
   } catch (error) {
-    console.error('[rest-push] test push error', error instanceof Error ? error.message : 'unknown');
-    return Response.json({ error: 'Could not send the test alert. Please retry.' }, { status: 503 });
+    const detail = error instanceof Error ? error.message.slice(0, 120) : 'unknown error';
+    console.error('[rest-push] test push error', detail);
+    return Response.json({ error: `Could not send the test alert (${detail}).` }, { status: 503 });
   }
 }

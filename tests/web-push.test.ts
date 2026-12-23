@@ -47,7 +47,7 @@ globalThis.fetch = async (input, init) => {
     pushCount++;
     assert.equal(new Headers(init?.headers).get('content-encoding'), 'aes128gcm');
     assert.match(new Headers(init?.headers).get('authorization')!, /^vapid t=/);
-    assert.equal(init?.redirect, 'error');
+    assert.equal(init?.redirect, 'manual');
     return new Response(null, { status: pushFails ? 503 : 201 });
   }
   return realFetch(input, init);
