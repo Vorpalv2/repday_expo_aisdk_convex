@@ -56,6 +56,8 @@ export type WorkoutSettings = {
   /** Account-wide split cache generation; changed atomically with split writes. */
   splitsRevision?: number;
   splitsMutationId?: string;
+  /** Account-wide BCA report cache generation; changed atomically with BCA writes/deletes. */
+  bcaRevision?: number;
   userId?: string;
   user?: { name?: string | null; email?: string | null } | null;
   initialized?: boolean;

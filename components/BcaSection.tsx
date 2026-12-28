@@ -179,8 +179,9 @@ export function BcaSection({
   hasPlusAccess,
   requirePlus,
   reports,
-  initialLoaded,
-  onReportsChange,
+  synced,
+  onSyncComplete,
+  onMutateReports,
   onToast,
 }: {
   uid: string;
@@ -193,14 +194,16 @@ export function BcaSection({
   hasPlusAccess: boolean;
   requirePlus: () => Promise<boolean>;
   reports: BcaReport[];
-  initialLoaded?: boolean;
-  onReportsChange: (next: BcaReport[]) => void;
+  synced: boolean;
+  onSyncComplete: (fetched: BcaReport[]) => void;
+  onMutateReports: (next: BcaReport[]) => void;
   onToast: (message: string) => void;
 }) {
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState('');
 
   // Modal state
+  const [reportsModalOpen, setReportsModalOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingExisting, setEditingExisting] = useState(false);
   const [draft, setDraft] = useState<FormDraft>(() => emptyDraft(timeZone));
@@ -232,30 +235,29 @@ export function BcaSection({
     [latest, previous],
   );
 
-  // Load reports once per uid if parent has not already fetched them
-  useEffect(() => {
-    if (initialLoaded) return;
-    let alive = true;
+  // On-demand Firestore fetch: only runs when user taps "Show saved reports" AND local cache is missing/stale
+  const syncReportsIfNeeded = async (forceRefresh = false) => {
+    if (loading) return;
+    if (synced && !forceRefresh) return;
     setLoading(true);
     setLoadError('');
-    void listBcaReports(uid)
-      .then((items) => {
-        if (!alive) return;
-        onReportsChange(items);
-      })
-      .catch((err) => {
-        if (!alive) return;
-        setLoadError(err instanceof Error ? err.message : 'Could not load BCA reports.');
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [uid, initialLoaded]);
+    try {
+      const items = await listBcaReports(uid);
+      onSyncComplete(items);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Could not load BCA reports.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const openSavedReports = (forceRefresh = false) => {
+    setReportsModalOpen(true);
+    void syncReportsIfNeeded(forceRefresh);
+  };
 
   const openNewManual = () => {
+    setReportsModalOpen(false);
     setEditingExisting(false);
     setDraft(emptyDraft(timeZone));
     setLowConfidence([]);
@@ -266,6 +268,7 @@ export function BcaSection({
 
   const runPhotoScan = async (openModalIfClosed: boolean) => {
     if (!(await requirePlus())) return;
+    if (openModalIfClosed) setReportsModalOpen(false);
     if (Platform.OS !== 'web') {
       onToast('Photo scanning is available on web. Enter your metrics manually here.');
       if (openModalIfClosed) {
@@ -396,7 +399,7 @@ export function BcaSection({
         ...reports.filter((item) => item.id !== saved.id),
         saved,
       ]);
-      onReportsChange(next);
+      onMutateReports(next);
       setEditorOpen(false);
       onToast(editingExisting ? 'BCA report updated.' : 'Digital BCA card saved.');
     } catch (err) {
@@ -412,7 +415,7 @@ export function BcaSection({
     try {
       await deleteBcaReport(uid, reportId);
       const next = reports.filter((item) => item.id !== reportId);
-      onReportsChange(next);
+      onMutateReports(next);
       setConfirmDeleteId(null);
       setDetailReport(null);
       onToast('BCA report deleted.');
@@ -429,6 +432,7 @@ export function BcaSection({
     const olderCandidate =
       sortedReports.find((r) => r.id !== newest.id && r.reportDate <= newest.reportDate) ??
       sortedReports.find((r) => r.id !== newest.id)!;
+    setReportsModalOpen(false);
     setDetailReport(null);
     setNewerId(newest.id);
     setOlderId(olderCandidate.id);
@@ -542,7 +546,7 @@ export function BcaSection({
 
   return (
     <View style={{ marginTop: 10, marginBottom: 6 }}>
-      {/* Main Progress Card */}
+      {/* Compact Zero-Read Progress Card */}
       <View
         style={[
           styles.card,
@@ -553,30 +557,18 @@ export function BcaSection({
           <View style={{ flex: 1, minWidth: 0 }}>
             <Text style={[styles.eyebrow, { color: palette.muted }]}>BODY COMPOSITION (BCA)</Text>
             <Text style={[styles.cardHeading, { color: palette.ink }]}>
-              {latest ? `Latest · ${formatDateLabel(latest.reportDate)}` : 'Digital BCA Reports'}
+              Digital BCA Reports
             </Text>
           </View>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-            {sortedReports.length >= 2 && (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Compare two BCA reports"
-                onPress={() => openCompare()}
-                style={[styles.smallBtn, { backgroundColor: palette.surfaceAlt, borderColor: palette.line }]}
-              >
-                <Text style={[styles.smallBtnText, { color: palette.blue }]}>Compare</Text>
-              </Pressable>
-            )}
-            {(sortedReports.length > 0 || Boolean(loadError)) && (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Enter BCA report manually"
-                onPress={() => void openNewManual()}
-                style={[styles.smallBtn, { backgroundColor: palette.surfaceAlt, borderColor: palette.line }]}
-              >
-                <Text style={[styles.smallBtnText, { color: palette.ink }]}>Manual</Text>
-              </Pressable>
-            )}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Enter BCA report manually"
+              onPress={() => openNewManual()}
+              style={[styles.smallBtn, { backgroundColor: palette.surfaceAlt, borderColor: palette.line }]}
+            >
+              <Text style={[styles.smallBtnText, { color: palette.ink }]}>Manual</Text>
+            </Pressable>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={hasPlusAccess ? 'Scan BCA report with AI' : 'AI photo scan, Repday Plus required'}
@@ -600,168 +592,292 @@ export function BcaSection({
           </View>
         </View>
 
-        {loading && sortedReports.length === 0 ? (
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 10 }}>
-            <ActivityIndicator size="small" color={palette.blue} />
-            <Text style={{ fontSize: 13, color: palette.muted }}>Loading saved BCA reports…</Text>
-          </View>
-        ) : loadError ? (
-          <Text style={{ fontSize: 13, color: NEGATIVE_COLOR, marginTop: 6 }}>{loadError}</Text>
-        ) : !latest ? (
-          <View style={{ marginTop: 10, gap: 10 }}>
-            <Text style={{ fontSize: 13, lineHeight: 19, color: palette.muted }}>
-              Turn gym InBody, Tanita, or Cult BCA printouts into clean digital cards and compare body
-              composition shifts against your Repday workouts.
-            </Text>
-            <View style={{ flexDirection: 'row', gap: 8 }}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={hasPlusAccess ? 'Scan BCA photo with AI' : 'Scan BCA photo with AI, Repday Plus required'}
-                onPress={() => void runPhotoScan(true)}
-                style={[
-                  styles.primaryAction,
-                  {
-                    backgroundColor: hasPlusAccess ? palette.button : GOLD_BG,
-                    flex: 1,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.primaryActionText,
-                    { color: hasPlusAccess ? palette.buttonText : GOLD_INK },
-                  ]}
-                >
-                  {hasPlusAccess ? 'Scan BCA photo' : 'Scan photo · PLUS'}
-                </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => openNewManual()}
-                style={[
-                  styles.secondaryAction,
-                  { backgroundColor: palette.surfaceAlt, borderColor: palette.line, flex: 1 },
-                ]}
-              >
-                <Text style={[styles.secondaryActionText, { color: palette.ink }]}>
-                  Enter manually
-                </Text>
-              </Pressable>
-            </View>
-            <Text style={{ fontSize: 11, color: palette.muted }}>
-              Privacy first: raw photos are discarded after scanning—only your confirmed numbers are saved.
-            </Text>
-          </View>
-        ) : (
-          <View style={{ marginTop: 12, gap: 12 }}>
-            {/* 3 Hero Metrics */}
-            <View style={{ flexDirection: 'row', gap: 8 }}>
-              {(
-                [
-                  { key: 'weightKg', label: 'Weight' },
-                  { key: 'skeletalMuscleMassKg', label: 'Muscle (SMM)' },
-                  { key: 'bodyFatPercent', label: 'Body Fat' },
-                ] as const
-              ).map(({ key, label }) => {
-                const meta = BCA_METRIC_META.find((m) => m.key === key)!;
-                const val = latest.metrics[key];
-                const d = latestComparison?.deltas.find((x) => x.key === key);
-                const formattedVal =
-                  key === 'weightKg' && typeof val === 'number'
-                    ? convertWeightText(val)
-                    : formatBcaMetricValue(val, meta);
-                return (
-                  <View
-                    key={key}
-                    style={[
-                      styles.metricBox,
-                      { backgroundColor: palette.surfaceAlt, borderColor: palette.line },
-                    ]}
-                  >
-                    <Text numberOfLines={1} style={[styles.metricLabel, { color: palette.muted }]}>
-                      {label}
-                    </Text>
-                    <Text numberOfLines={1} style={[styles.metricValue, { color: palette.ink }]}>
-                      {formattedVal}
-                    </Text>
-                    {d ? (
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          marginTop: 3,
-                          fontSize: 11,
-                          fontWeight: '800',
-                          color: deltaColor(d.sentiment),
-                          fontVariant: ['tabular-nums'],
-                        }}
-                      >
-                        {formatBcaDelta(d.delta, meta.decimals, meta.unit)}
-                      </Text>
-                    ) : (
-                      <Text numberOfLines={1} style={{ marginTop: 3, fontSize: 11, color: palette.muted }}>
-                        {latest.machineBrand || (latest.source === 'scan' ? 'AI scan' : 'Manual')}
-                      </Text>
-                    )}
-                  </View>
-                );
-              })}
-            </View>
+        <Text style={{ fontSize: 13, lineHeight: 19, color: palette.muted, marginTop: 8 }}>
+          {synced && latest
+            ? `${sortedReports.length} saved ${sortedReports.length === 1 ? 'report' : 'reports'} · Latest ${formatDateLabel(latest.reportDate)} (${convertWeightText(latest.metrics.weightKg)}${typeof latest.metrics.bodyFatPercent === 'number' ? ` · ${latest.metrics.bodyFatPercent.toFixed(1)}% BF` : ''})`
+            : 'View your digital BCA cards, track muscle & fat shifts, and compare against your workouts.'}
+        </Text>
 
-            {/* Saved Reports List (compact, newest first) */}
-            <View style={{ gap: 6 }}>
-              {sortedReports.slice(0, 4).map((item) => (
-                <Pressable
-                  key={item.id}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Open BCA report from ${item.reportDate}`}
-                  onPress={() => {
-                    setConfirmDeleteId(null);
-                    setDetailReport(item);
-                  }}
-                  style={[
-                    styles.reportRow,
-                    { backgroundColor: palette.surfaceAlt, borderColor: palette.line },
-                  ]}
-                >
-                  <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text numberOfLines={1} style={{ fontSize: 14, fontWeight: '800', color: palette.ink }}>
-                      {formatDateLabel(item.reportDate)}
-                      {item.machineBrand ? ` · ${item.machineBrand}` : ''}
-                    </Text>
-                    <Text numberOfLines={1} style={{ fontSize: 12, color: palette.muted, marginTop: 2 }}>
-                      {convertWeightText(item.metrics.weightKg)}
-                      {typeof item.metrics.bodyFatPercent === 'number'
-                        ? ` · ${item.metrics.bodyFatPercent.toFixed(1)}% BF`
-                        : ''}
-                      {typeof item.metrics.skeletalMuscleMassKg === 'number'
-                        ? ` · ${item.metrics.skeletalMuscleMassKg.toFixed(1)} kg SMM`
-                        : ''}
-                    </Text>
-                  </View>
-                  <Text style={{ fontSize: 18, fontWeight: '700', color: palette.muted }}>›</Text>
-                </Pressable>
-              ))}
-            </View>
-
-            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-              <Pressable accessibilityRole="button" onPress={() => void openNewManual()}>
-                <Text style={{ fontSize: 12, fontWeight: '700', color: palette.blue }}>
-                  + Add manually
-                </Text>
-              </Pressable>
-              {sortedReports.length < 2 ? (
-                <Text style={{ fontSize: 11, color: palette.muted }}>
-                  Add 1 more report to unlock AI comparison
-                </Text>
-              ) : (
-                <Text style={{ fontSize: 11, color: palette.muted }}>
-                  {sortedReports.length} saved reports
-                </Text>
-              )}
-            </View>
-          </View>
-        )}
+        <View style={{ flexDirection: 'row', gap: 8, marginTop: 12 }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Show saved BCA reports"
+            onPress={() => openSavedReports(false)}
+            style={[
+              styles.secondaryAction,
+              {
+                backgroundColor: palette.surfaceAlt,
+                borderColor: palette.line,
+                flex: 1,
+                flexDirection: 'row',
+                gap: 6,
+              },
+            ]}
+          >
+            <Text style={[styles.secondaryActionText, { color: palette.ink }]}>
+              {synced && sortedReports.length > 0
+                ? `Show saved reports (${sortedReports.length})`
+                : 'Show saved reports'}
+            </Text>
+            <Text style={{ fontSize: 14, fontWeight: '800', color: palette.blue }}>›</Text>
+          </Pressable>
+          {synced && sortedReports.length >= 2 && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Compare two BCA reports"
+              onPress={() => openCompare()}
+              style={[
+                styles.secondaryAction,
+                {
+                  backgroundColor: palette.surfaceAlt,
+                  borderColor: palette.line,
+                  paddingHorizontal: 14,
+                },
+              ]}
+            >
+              <Text style={[styles.secondaryActionText, { color: palette.blue }]}>Compare</Text>
+            </Pressable>
+          )}
+        </View>
       </View>
+
+      {/* ====================================================================
+          MODAL 0: SAVED BCA REPORTS POPUP (LAZY-LOADED + REVISION CACHED)
+         ==================================================================== */}
+      <Modal
+        visible={reportsModalOpen}
+        transparent
+        animationType="slide"
+        statusBarTranslucent
+        onRequestClose={() => setReportsModalOpen(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Close saved BCA reports"
+            onPress={() => setReportsModalOpen(false)}
+            style={StyleSheet.absoluteFill}
+          />
+          <View
+            accessibilityViewIsModal
+            style={[
+              styles.modalSheet,
+              { backgroundColor: palette.surface, borderColor: palette.line },
+            ]}
+          >
+            <View style={styles.modalHead}>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.eyebrow, { color: palette.blue }]}>BODY COMPOSITION (BCA)</Text>
+                <Text style={[styles.modalTitle, { color: palette.ink }]}>
+                  {latest ? `Saved Reports (${sortedReports.length})` : 'Saved BCA Reports'}
+                </Text>
+              </View>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Refresh saved BCA reports from cloud"
+                  disabled={loading}
+                  onPress={() => void syncReportsIfNeeded(true)}
+                  style={[styles.closeBtn, { backgroundColor: palette.surfaceAlt, opacity: loading ? 0.5 : 1 }]}
+                >
+                  <Text style={{ fontSize: 16, fontWeight: '800', color: palette.blue }}>↻</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Close"
+                  onPress={() => setReportsModalOpen(false)}
+                  style={[styles.closeBtn, { backgroundColor: palette.surfaceAlt }]}
+                >
+                  <Text style={{ fontSize: 20, fontWeight: '700', color: palette.ink }}>×</Text>
+                </Pressable>
+              </View>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 12, paddingBottom: 14 }}>
+              {loading && sortedReports.length === 0 ? (
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 16 }}>
+                  <ActivityIndicator size="small" color={palette.blue} />
+                  <Text style={{ fontSize: 13, color: palette.muted }}>Loading saved BCA reports…</Text>
+                </View>
+              ) : loadError ? (
+                <View style={{ gap: 10, paddingVertical: 8 }}>
+                  <Text style={{ fontSize: 13, color: NEGATIVE_COLOR }}>{loadError}</Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => void syncReportsIfNeeded(true)}
+                    style={[styles.secondaryAction, { backgroundColor: palette.surfaceAlt, borderColor: palette.line }]}
+                  >
+                    <Text style={[styles.secondaryActionText, { color: palette.blue }]}>Retry</Text>
+                  </Pressable>
+                </View>
+              ) : !latest ? (
+                <View style={{ gap: 12, paddingVertical: 6 }}>
+                  <Text style={{ fontSize: 13, lineHeight: 19, color: palette.muted }}>
+                    No BCA reports saved yet. Turn gym InBody, Tanita, or Cult printouts into clean
+                    digital cards and compare body composition shifts against your Repday workouts.
+                  </Text>
+                  <View style={{ flexDirection: 'row', gap: 8 }}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={hasPlusAccess ? 'Scan BCA photo with AI' : 'Scan BCA photo with AI, Repday Plus required'}
+                      onPress={() => void runPhotoScan(true)}
+                      style={[
+                        styles.primaryAction,
+                        {
+                          backgroundColor: hasPlusAccess ? palette.button : GOLD_BG,
+                          flex: 1,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.primaryActionText,
+                          { color: hasPlusAccess ? palette.buttonText : GOLD_INK },
+                        ]}
+                      >
+                        {hasPlusAccess ? 'Scan BCA photo' : 'Scan photo · PLUS'}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => openNewManual()}
+                      style={[
+                        styles.secondaryAction,
+                        { backgroundColor: palette.surfaceAlt, borderColor: palette.line, flex: 1 },
+                      ]}
+                    >
+                      <Text style={[styles.secondaryActionText, { color: palette.ink }]}>
+                        Enter manually
+                      </Text>
+                    </Pressable>
+                  </View>
+                  <Text style={{ fontSize: 11, color: palette.muted }}>
+                    Privacy first: raw photos are discarded after scanning—only your confirmed numbers are saved.
+                  </Text>
+                </View>
+              ) : (
+                <>
+                  {/* 3 Hero Metrics */}
+                  <View style={{ flexDirection: 'row', gap: 8 }}>
+                    {(
+                      [
+                        { key: 'weightKg', label: 'Weight' },
+                        { key: 'skeletalMuscleMassKg', label: 'Muscle (SMM)' },
+                        { key: 'bodyFatPercent', label: 'Body Fat' },
+                      ] as const
+                    ).map(({ key, label }) => {
+                      const meta = BCA_METRIC_META.find((m) => m.key === key)!;
+                      const val = latest.metrics[key];
+                      const d = latestComparison?.deltas.find((x) => x.key === key);
+                      const formattedVal =
+                        key === 'weightKg' && typeof val === 'number'
+                          ? convertWeightText(val)
+                          : formatBcaMetricValue(val, meta);
+                      return (
+                        <View
+                          key={key}
+                          style={[
+                            styles.metricBox,
+                            { backgroundColor: palette.surfaceAlt, borderColor: palette.line },
+                          ]}
+                        >
+                          <Text numberOfLines={1} style={[styles.metricLabel, { color: palette.muted }]}>
+                            {label}
+                          </Text>
+                          <Text numberOfLines={1} style={[styles.metricValue, { color: palette.ink }]}>
+                            {formattedVal}
+                          </Text>
+                          {d ? (
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                marginTop: 3,
+                                fontSize: 11,
+                                fontWeight: '800',
+                                color: deltaColor(d.sentiment),
+                                fontVariant: ['tabular-nums'],
+                              }}
+                            >
+                              {formatBcaDelta(d.delta, meta.decimals, meta.unit)}
+                            </Text>
+                          ) : (
+                            <Text numberOfLines={1} style={{ marginTop: 3, fontSize: 11, color: palette.muted }}>
+                              {latest.machineBrand || (latest.source === 'scan' ? 'AI scan' : 'Manual')}
+                            </Text>
+                          )}
+                        </View>
+                      );
+                    })}
+                  </View>
+
+                  {/* Saved Reports List */}
+                  <View style={{ gap: 6 }}>
+                    {sortedReports.map((item) => (
+                      <Pressable
+                        key={item.id}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Open BCA report from ${item.reportDate}`}
+                        onPress={() => {
+                          setReportsModalOpen(false);
+                          setConfirmDeleteId(null);
+                          setDetailReport(item);
+                        }}
+                        style={[
+                          styles.reportRow,
+                          { backgroundColor: palette.surfaceAlt, borderColor: palette.line },
+                        ]}
+                      >
+                        <View style={{ flex: 1, minWidth: 0 }}>
+                          <Text numberOfLines={1} style={{ fontSize: 14, fontWeight: '800', color: palette.ink }}>
+                            {formatDateLabel(item.reportDate)}
+                            {item.machineBrand ? ` · ${item.machineBrand}` : ''}
+                          </Text>
+                          <Text numberOfLines={1} style={{ fontSize: 12, color: palette.muted, marginTop: 2 }}>
+                            {convertWeightText(item.metrics.weightKg)}
+                            {typeof item.metrics.bodyFatPercent === 'number'
+                              ? ` · ${item.metrics.bodyFatPercent.toFixed(1)}% BF`
+                              : ''}
+                            {typeof item.metrics.skeletalMuscleMassKg === 'number'
+                              ? ` · ${item.metrics.skeletalMuscleMassKg.toFixed(1)} kg SMM`
+                              : ''}
+                          </Text>
+                        </View>
+                        <Text style={{ fontSize: 18, fontWeight: '700', color: palette.muted }}>›</Text>
+                      </Pressable>
+                    ))}
+                  </View>
+
+                  <View style={{ flexDirection: 'row', gap: 8 }}>
+                    {sortedReports.length >= 2 && (
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => openCompare()}
+                        style={[styles.primaryAction, { backgroundColor: palette.button, flex: 1 }]}
+                      >
+                        <Text style={[styles.primaryActionText, { color: palette.buttonText }]}>
+                          Compare reports
+                        </Text>
+                      </Pressable>
+                    )}
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => openNewManual()}
+                      style={[
+                        styles.secondaryAction,
+                        { backgroundColor: palette.surfaceAlt, borderColor: palette.line, flex: 1 },
+                      ]}
+                    >
+                      <Text style={[styles.secondaryActionText, { color: palette.ink }]}>
+                        + Add manual
+                      </Text>
+                    </Pressable>
+                  </View>
+                </>
+              )}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
 
       {/* ====================================================================
           MODAL 1: SCAN / MANUAL ENTRY & CONFIRMATION FORM
