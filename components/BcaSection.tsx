@@ -172,6 +172,7 @@ export function BcaSection({
   uid,
   palette,
   history,
+  onLoadHistoryRange,
   goal,
   unit,
   timeZone,
@@ -185,6 +186,7 @@ export function BcaSection({
   uid: string;
   palette: BcaPalette;
   history: WorkoutRecord[];
+  onLoadHistoryRange?: (start: number, end: number) => Promise<void>;
   goal: TrainingGoal;
   unit: WeightUnit;
   timeZone: string;
@@ -216,6 +218,7 @@ export function BcaSection({
   const [olderId, setOlderId] = useState('');
   const [newerId, setNewerId] = useState('');
   const [pickingSlot, setPickingSlot] = useState<'older' | 'newer' | null>(null);
+  const [windowLoading, setWindowLoading] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
   const [aiError, setAiError] = useState('');
   const [aiSummary, setAiSummary] = useState('');
@@ -448,6 +451,26 @@ export function BcaSection({
     const workouts = summarizeWorkoutsInWindow(history, first.reportDate, second.reportDate, timeZone);
     return { older: first, newer: second, ...comparison, workouts };
   }, [selectedOlder, selectedNewer, history, timeZone]);
+
+  // Auto-load Firestore workouts spanning the selected BCA comparison window (cached per range).
+  const compareFromDate = activeCompare?.older.reportDate ?? null;
+  const compareToDate = activeCompare?.newer.reportDate ?? null;
+  useEffect(() => {
+    if (!compareOpen || !compareFromDate || !compareToDate || !onLoadHistoryRange) return;
+    const startMs = Date.parse(`${compareFromDate}T00:00:00Z`) - 86_400_000;
+    const endMs = Date.parse(`${compareToDate}T00:00:00Z`) + 2 * 86_400_000;
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return;
+    let alive = true;
+    setWindowLoading(true);
+    void onLoadHistoryRange(startMs, endMs)
+      .catch(() => {})
+      .finally(() => {
+        if (alive) setWindowLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [compareOpen, compareFromDate, compareToDate, onLoadHistoryRange]);
 
   const runAiComparison = async () => {
     if (!activeCompare || aiBusy) return;
@@ -1460,7 +1483,15 @@ export function BcaSection({
                   <Text style={[styles.eyebrow, { color: palette.muted, marginBottom: 4 }]}>
                     TRAINING IN THIS WINDOW
                   </Text>
-                  {activeCompare.workouts.workoutCount > 0 ? (
+                  {windowLoading ? (
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                      <ActivityIndicator size="small" color={palette.blue} />
+                      <Text style={{ fontSize: 13, color: palette.muted }}>
+                        Loading workouts from {formatDateLabel(activeCompare.older.reportDate)} to{' '}
+                        {formatDateLabel(activeCompare.newer.reportDate)}…
+                      </Text>
+                    </View>
+                  ) : activeCompare.workouts.workoutCount > 0 ? (
                     <Text style={{ fontSize: 13, lineHeight: 19, color: palette.ink }}>
                       <Text style={{ fontWeight: '800' }}>
                         {activeCompare.workouts.workoutCount} workouts
@@ -1481,11 +1512,11 @@ export function BcaSection({
                 {/* AI Analysis CTA & Output */}
                 <Pressable
                   accessibilityRole="button"
-                  disabled={aiBusy}
+                  disabled={aiBusy || windowLoading}
                   onPress={() => void runAiComparison()}
                   style={[
                     styles.primaryAction,
-                    { backgroundColor: GOLD_BG, opacity: aiBusy ? 0.7 : 1 },
+                    { backgroundColor: GOLD_BG, opacity: aiBusy || windowLoading ? 0.7 : 1 },
                   ]}
                 >
                   {aiBusy ? (
