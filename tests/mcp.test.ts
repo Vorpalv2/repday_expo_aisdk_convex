@@ -403,10 +403,10 @@ test('MCP protocol handshake, read tools, resources, and split/schedule writes s
   const notifRes = await mcpRoute.POST(f.mcpReq(token, { jsonrpc: '2.0', method: 'notifications/initialized' }));
   assert.equal(notifRes.status, 202);
 
-  // tools/list returns all 19 tools
+  // tools/list returns all 21 tools
   f.resetCalls();
   const toolsJson = await (await mcpRoute.POST(f.mcpReq(token, { jsonrpc: '2.0', id: 2, method: 'tools/list' }))).json();
-  assert.equal(toolsJson.result.tools.length, 19);
+  assert.equal(toolsJson.result.tools.length, 21);
 
   // Warm get_today_workout uses only 2 Firestore doc reads (settings + that day's split) and 0 auth reads!
   f.resetCalls();
@@ -755,5 +755,80 @@ test('MCP BCA tools list reports and compare progress with workout window correl
   assert.equal(bf.sentiment, 'positive');
   assert.equal(cmpData.workoutSummary.workoutCount, 1);
   assert.equal(cmpData.workoutSummary.totalVolumeKg, 1500);
+  assert.ok(f.calls() <= 10);
+
+  // 3. save_bca_report creates a new report with 0 DB reads and bumps bcaRevision
+  const revBeforeCreate = f.getDoc('users/owner/settings/main')?.bcaRevision ?? 0;
+  f.resetCalls();
+  const createRes = await mcpRoute.POST(f.mcpReq(token, {
+    jsonrpc: '2.0',
+    id: 12,
+    method: 'tools/call',
+    params: {
+      name: 'save_bca_report',
+      arguments: {
+        reportDate: '2026-12-28',
+        machineBrand: 'InBody 570',
+        notes: 'Fasted morning scan',
+        metrics: {
+          weightKg: 74.8,
+          skeletalMuscleMassKg: 35.6,
+          bodyFatPercent: 18.4,
+          segmentalLean: { leftArmKg: 3.4, rightArmKg: 3.5 },
+        },
+      },
+    },
+  }));
+  assert.equal(createRes.status, 200);
+  const createdData = (await createRes.json()).result.structuredContent;
+  assert.equal(createdData.saved, true);
+  assert.equal(createdData.created, true);
+  assert.equal(createdData.report.reportDate, '2026-12-28');
+  assert.equal(createdData.report.metrics.weightKg, 74.8);
+  assert.equal(f.firestoreReads(), 0);
+  assert.equal(f.getDoc('users/owner/settings/main')?.bcaRevision, revBeforeCreate + 1);
+  assert.ok(f.getDoc(`users/owner/bcaReports/${createdData.report.id}`));
+
+  // 4. save_bca_report with reportId patches partial fields (1 DB read) & bumps bcaRevision
+  f.resetCalls();
+  const editRes = await mcpRoute.POST(f.mcpReq(token, {
+    jsonrpc: '2.0',
+    id: 13,
+    method: 'tools/call',
+    params: {
+      name: 'save_bca_report',
+      arguments: {
+        reportId: createdData.report.id,
+        metrics: { bodyFatPercent: 18.1, segmentalLean: { trunkKg: 27.5 } },
+      },
+    },
+  }));
+  assert.equal(editRes.status, 200);
+  const editedData = (await editRes.json()).result.structuredContent;
+  assert.equal(editedData.saved, true);
+  assert.equal(editedData.created, false);
+  assert.equal(editedData.report.metrics.weightKg, 74.8);
+  assert.equal(editedData.report.metrics.skeletalMuscleMassKg, 35.6);
+  assert.equal(editedData.report.metrics.bodyFatPercent, 18.1);
+  assert.equal(editedData.report.metrics.segmentalLean.leftArmKg, 3.4);
+  assert.equal(editedData.report.metrics.segmentalLean.trunkKg, 27.5);
+  assert.equal(f.firestoreReads(), 1);
+  assert.equal(f.getDoc('users/owner/settings/main')?.bcaRevision, revBeforeCreate + 2);
+
+  // 5. delete_bca_report removes the report (1 DB read) & bumps bcaRevision
+  f.resetCalls();
+  const delRes = await mcpRoute.POST(f.mcpReq(token, {
+    jsonrpc: '2.0',
+    id: 14,
+    method: 'tools/call',
+    params: { name: 'delete_bca_report', arguments: { reportId: createdData.report.id } },
+  }));
+  assert.equal(delRes.status, 200);
+  const delData = (await delRes.json()).result.structuredContent;
+  assert.equal(delData.deleted, true);
+  assert.equal(delData.reportId, createdData.report.id);
+  assert.equal(f.firestoreReads(), 1);
+  assert.equal(f.getDoc(`users/owner/bcaReports/${createdData.report.id}`), null);
+  assert.equal(f.getDoc('users/owner/settings/main')?.bcaRevision, revBeforeCreate + 3);
   assert.ok(f.calls() <= 10);
 });

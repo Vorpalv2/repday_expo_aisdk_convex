@@ -4,8 +4,12 @@ import { splitSessions, type SplitDocument } from '../../backend/firebase/splitC
 import { EXERCISES, type Exercise } from '../../data/exercises';
 import { activityWeek } from '../activityWeek';
 import {
+  BCA_DATE_PATTERN,
+  bcaId,
+  cleanOptionalMetrics,
   compareBcaMetrics,
   decodeBcaReport,
+  encodeBcaReport,
   sortBcaReportsNewestFirst,
   summarizeWorkoutsInWindow,
   type BcaReport,
@@ -1599,6 +1603,189 @@ async function compareBcaReportsTool(uid: string, rawArgs: unknown, warmAuth: bo
   };
 }
 
+const bcaSegmentalPatchSchema = z
+  .object({
+    leftArmKg: z.number().finite().min(0.3).max(30).nullable().optional(),
+    rightArmKg: z.number().finite().min(0.3).max(30).nullable().optional(),
+    trunkKg: z.number().finite().min(5).max(100).nullable().optional(),
+    leftLegKg: z.number().finite().min(1).max(50).nullable().optional(),
+    rightLegKg: z.number().finite().min(1).max(50).nullable().optional(),
+  })
+  .strict();
+
+const bcaMetricsPatchSchema = z
+  .object({
+    weightKg: z.number().finite().min(20).max(350).optional(),
+    skeletalMuscleMassKg: z.number().finite().min(5).max(120).nullable().optional(),
+    bodyFatMassKg: z.number().finite().min(1).max(200).nullable().optional(),
+    bodyFatPercent: z.number().finite().min(2).max(75).nullable().optional(),
+    bmi: z.number().finite().min(10).max(80).nullable().optional(),
+    bmrKcal: z.number().finite().min(500).max(6000).nullable().optional(),
+    visceralFatLevel: z.number().finite().min(1).max(40).nullable().optional(),
+    totalBodyWaterL: z.number().finite().min(10).max(120).nullable().optional(),
+    proteinKg: z.number().finite().min(2).max(40).nullable().optional(),
+    mineralKg: z.number().finite().min(0.5).max(15).nullable().optional(),
+    inBodyScore: z.number().finite().min(1).max(120).nullable().optional(),
+    segmentalLean: bcaSegmentalPatchSchema.nullable().optional(),
+  })
+  .strict();
+
+const saveBcaReportInput = z
+  .object({
+    reportId: z.string().min(1).max(200).optional(),
+    reportDate: z.string().regex(BCA_DATE_PATTERN, 'Use YYYY-MM-DD date format.').optional(),
+    machineBrand: z.string().trim().max(60).nullable().optional(),
+    notes: z.string().trim().max(500).nullable().optional(),
+    source: z.enum(['scan', 'manual']).optional(),
+    metrics: bcaMetricsPatchSchema.optional(),
+  })
+  .strict();
+
+async function saveBcaReportTool(uid: string, rawArgs: unknown) {
+  const input = saveBcaReportInput.parse(rawArgs ?? {});
+  const now = Date.now();
+  let existing: BcaReport | null = null;
+
+  if (input.reportId) {
+    const rawDoc = await readDocument(`users/${uid}/bcaReports/${encodeURIComponent(input.reportId)}`);
+    existing = rawDoc ? decodeBcaReport(input.reportId, rawDoc) : null;
+    if (!existing) {
+      throw new ServerError(404, `BCA report not found: ${input.reportId}`);
+    }
+  }
+
+  const reportDate = input.reportDate ?? existing?.reportDate;
+  if (!reportDate || !BCA_DATE_PATTERN.test(reportDate)) {
+    throw new ServerError(400, 'reportDate (YYYY-MM-DD) is required when creating a new BCA report.');
+  }
+
+  // Merge existing metrics with provided patch (null clears an optional metric)
+  const mergedMetricsRaw: Record<string, unknown> = existing ? { ...existing.metrics } : {};
+  if (input.metrics) {
+    for (const [key, val] of Object.entries(input.metrics)) {
+      if (key === 'segmentalLean') {
+        if (val === null) {
+          delete mergedMetricsRaw.segmentalLean;
+        } else if (val && typeof val === 'object') {
+          const prevSeg =
+            existing?.metrics.segmentalLean && typeof existing.metrics.segmentalLean === 'object'
+              ? { ...existing.metrics.segmentalLean }
+              : {};
+          const mergedSeg: Record<string, unknown> = { ...prevSeg };
+          for (const [sk, sv] of Object.entries(val)) {
+            if (sv === null) delete mergedSeg[sk];
+            else if (typeof sv === 'number') mergedSeg[sk] = sv;
+          }
+          if (Object.keys(mergedSeg).length > 0) mergedMetricsRaw.segmentalLean = mergedSeg;
+          else delete mergedMetricsRaw.segmentalLean;
+        }
+      } else if (val === null) {
+        delete mergedMetricsRaw[key];
+      } else if (typeof val === 'number') {
+        mergedMetricsRaw[key] = val;
+      }
+    }
+  }
+
+  const cleanedMetrics = cleanOptionalMetrics(mergedMetricsRaw);
+  if (!cleanedMetrics) {
+    throw new ServerError(
+      400,
+      'Valid metrics are required (weightKg between 20 and 350 kg is mandatory).',
+    );
+  }
+
+  const machineBrand =
+    input.machineBrand === null
+      ? undefined
+      : input.machineBrand !== undefined
+        ? input.machineBrand.trim() || undefined
+        : existing?.machineBrand;
+
+  const notes =
+    input.notes === null
+      ? undefined
+      : input.notes !== undefined
+        ? input.notes.trim() || undefined
+        : existing?.notes;
+
+  const id = existing ? existing.id : bcaId();
+  const createdAt = existing ? existing.createdAt : now;
+  const updatedAt = Math.max(now, createdAt);
+  const report: BcaReport = {
+    id,
+    version: 1,
+    reportDate,
+    ...(machineBrand ? { machineBrand: machineBrand.slice(0, 60) } : {}),
+    metrics: cleanedMetrics,
+    ...(notes ? { notes: notes.slice(0, 500) } : {}),
+    source: input.source ?? existing?.source ?? 'scan',
+    createdAt,
+    updatedAt,
+  };
+
+  const encoded = encodeBcaReport(report);
+  const settingsWrite: Record<string, unknown> = documentWrite(
+    `users/${uid}/settings/main`,
+    { updatedAt: now },
+    true,
+  );
+  settingsWrite.updateTransforms = [
+    { fieldPath: 'bcaRevision', increment: firestoreIncrement(1) },
+  ];
+
+  await commitWrites([
+    documentWrite(`users/${uid}/bcaReports/${encodeURIComponent(id)}`, encoded, false),
+    settingsWrite,
+  ]);
+
+  return {
+    saved: true,
+    created: !existing,
+    report: {
+      id: report.id,
+      reportDate: report.reportDate,
+      source: report.source,
+      machineBrand: report.machineBrand ?? null,
+      notes: report.notes ?? null,
+      metrics: report.metrics,
+    },
+  };
+}
+
+const deleteBcaReportInput = z.object({
+  reportId: z.string().min(1).max(200),
+});
+
+async function deleteBcaReportTool(uid: string, rawArgs: unknown) {
+  const { reportId } = deleteBcaReportInput.parse(rawArgs ?? {});
+  const path = `users/${uid}/bcaReports/${encodeURIComponent(reportId)}`;
+  const rawDoc = await readDocument(path);
+  const existing = rawDoc ? decodeBcaReport(reportId, rawDoc) : null;
+  if (!existing) {
+    throw new ServerError(404, `BCA report not found: ${reportId}`);
+  }
+
+  const now = Date.now();
+  const settingsWrite: Record<string, unknown> = documentWrite(
+    `users/${uid}/settings/main`,
+    { updatedAt: now },
+    true,
+  );
+  settingsWrite.updateTransforms = [
+    { fieldPath: 'bcaRevision', increment: firestoreIncrement(1) },
+  ];
+
+  await commitWrites([documentDelete(path), settingsWrite]);
+
+  return {
+    deleted: true,
+    reportId,
+    reportDate: existing.reportDate,
+    machineBrand: existing.machineBrand ?? null,
+  };
+}
+
 export const MCP_TOOLS = [
   {
     name: 'get_today_workout',
@@ -1900,6 +2087,64 @@ export const MCP_TOOLS = [
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
   },
+  {
+    name: 'save_bca_report',
+    description: 'Create a new Body Composition Analysis (BCA) report or edit an existing one (omit reportId to create; pass reportId from get_bca_reports to patch specific fields). All mass metrics must be in kilograms (kg); NEVER include PII (name, email, phone, member ID). Automatically bumps Repday’s bcaRevision so connected devices sync cleanly. 0 DB reads on create, 1 read on edit + 1 atomic write.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reportId: { type: 'string', description: 'Optional existing BCA report ID (from get_bca_reports) to edit/patch. Omit to create a new report.' },
+        reportDate: { type: 'string', description: 'Scan date in YYYY-MM-DD format (required on create; optional on edit).' },
+        machineBrand: { type: ['string', 'null'], description: 'Optional machine name (e.g. "InBody 270", "Tanita", "Cult"). Pass null to clear.' },
+        notes: { type: ['string', 'null'], description: 'Optional non-PII note (e.g. "Fasted morning scan"). Pass null to clear.' },
+        source: { type: 'string', enum: ['scan', 'manual'], description: 'How the values were entered (defaults to "scan" on create).' },
+        metrics: {
+          type: 'object',
+          description: 'BCA metrics in kg / % / kcal. weightKg (20–350) is required when creating a new report. On edit, only include fields to update (pass null on an optional metric to remove it).',
+          properties: {
+            weightKg: { type: 'number', minimum: 20, maximum: 350 },
+            skeletalMuscleMassKg: { type: ['number', 'null'], minimum: 5, maximum: 120 },
+            bodyFatMassKg: { type: ['number', 'null'], minimum: 1, maximum: 200 },
+            bodyFatPercent: { type: ['number', 'null'], minimum: 2, maximum: 75 },
+            bmi: { type: ['number', 'null'], minimum: 10, maximum: 80 },
+            bmrKcal: { type: ['number', 'null'], minimum: 500, maximum: 6000 },
+            visceralFatLevel: { type: ['number', 'null'], minimum: 1, maximum: 40 },
+            totalBodyWaterL: { type: ['number', 'null'], minimum: 10, maximum: 120 },
+            proteinKg: { type: ['number', 'null'], minimum: 2, maximum: 40 },
+            mineralKg: { type: ['number', 'null'], minimum: 0.5, maximum: 15 },
+            inBodyScore: { type: ['number', 'null'], minimum: 1, maximum: 120 },
+            segmentalLean: {
+              type: ['object', 'null'],
+              properties: {
+                leftArmKg: { type: ['number', 'null'], minimum: 0.3, maximum: 30 },
+                rightArmKg: { type: ['number', 'null'], minimum: 0.3, maximum: 30 },
+                trunkKg: { type: ['number', 'null'], minimum: 5, maximum: 100 },
+                leftLegKg: { type: ['number', 'null'], minimum: 1, maximum: 50 },
+                rightLegKg: { type: ['number', 'null'], minimum: 1, maximum: 50 },
+              },
+              additionalProperties: false,
+            },
+          },
+          additionalProperties: false,
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  },
+  {
+    name: 'delete_bca_report',
+    description: 'Permanently delete a saved Body Composition Analysis (BCA) report by reportId (from get_bca_reports or save_bca_report) and bump Repday’s bcaRevision so connected devices stay in sync. Only 1 DB read + 1 atomic write.',
+    inputSchema: {
+      type: 'object',
+      required: ['reportId'],
+      properties: {
+        reportId: { type: 'string', description: 'Exact ID of the saved BCA report to delete.' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+  },
 ] as const;
 
 export const MCP_RESOURCES = [
@@ -1938,6 +2183,8 @@ async function runTool(uid: string, name: string, args: unknown, warmAuth: boole
     case 'set_today_rest_day': return setTodayRestDayTool(uid, args);
     case 'get_bca_reports': return getBcaReportsTool(uid, args);
     case 'compare_bca_reports': return compareBcaReportsTool(uid, args, warmAuth);
+    case 'save_bca_report': return saveBcaReportTool(uid, args);
+    case 'delete_bca_report': return deleteBcaReportTool(uid, args);
     default: throw new ServerError(404, `Unknown MCP tool: ${name}`);
   }
 }
@@ -1971,7 +2218,7 @@ export async function handleMcpRpc(uid: string, rpc: JsonRpcRequest, options: { 
               tools: { listChanged: false },
               resources: { listChanged: false },
             },
-            instructions: 'Repday workout tracker MCP server. All stored weights and BCA mass metrics are in kilograms (kg); check the user’s weightUnit when presenting values. Prefer get_today_workout (only 2 reads; accepts dayOffset 0 for today, 1 for tomorrow, -7..7) for checking any day’s split and exercises instead of list_splits, and use nameFilter on get_recent_workouts when filtering by split name. Use get_bca_reports and compare_bca_reports to inspect body composition scans (InBody/Tanita/etc.) and correlate muscle/fat changes against training volume. For live chat-based workout tracking, use start_workout → log_workout_sets (supports shorthand like setCount + weight while keeping planned reps) → get_active_workout → finish_workout. When start_workout returns, always show the user the full numbered list of all exercises in today’s split upfront (using formattedExerciseList) instead of feeding exercises one by one.',
+            instructions: 'Repday workout tracker MCP server. All stored weights and BCA mass metrics are in kilograms (kg); check the user’s weightUnit when presenting values. Prefer get_today_workout (only 2 reads; accepts dayOffset 0 for today, 1 for tomorrow, -7..7) for checking any day’s split and exercises instead of list_splits, and use nameFilter on get_recent_workouts when filtering by split name. Use get_bca_reports, save_bca_report (create or edit), delete_bca_report, and compare_bca_reports to manage body composition scans (InBody/Tanita/etc.) and correlate muscle/fat changes against training volume — never store PII in BCA reports. For live chat-based workout tracking, use start_workout → log_workout_sets (supports shorthand like setCount + weight while keeping planned reps) → get_active_workout → finish_workout. When start_workout returns, always show the user the full numbered list of all exercises in today’s split upfront (using formattedExerciseList) instead of feeding exercises one by one.',
           },
         };
       }
