@@ -115,8 +115,15 @@ async function mcpFixture(options: { premium?: boolean; manual?: boolean } = {})
           const field = orderBy.field.fieldPath;
           const desc = orderBy.direction === 'DESCENDING';
           rows.sort((a, b) => {
-            const av = Number(a.document.fields[field]?.integerValue ?? a.document.fields[field]?.doubleValue ?? 0);
-            const bv = Number(b.document.fields[field]?.integerValue ?? b.document.fields[field]?.doubleValue ?? 0);
+            const af = a.document.fields[field];
+            const bf = b.document.fields[field];
+            if (typeof af?.stringValue === 'string' || typeof bf?.stringValue === 'string') {
+              const as = String(af?.stringValue ?? '');
+              const bs = String(bf?.stringValue ?? '');
+              return desc ? bs.localeCompare(as) : as.localeCompare(bs);
+            }
+            const av = Number(af?.integerValue ?? af?.doubleValue ?? 0);
+            const bv = Number(bf?.integerValue ?? bf?.doubleValue ?? 0);
             return desc ? bv - av : av - bv;
           });
         }
@@ -396,10 +403,10 @@ test('MCP protocol handshake, read tools, resources, and split/schedule writes s
   const notifRes = await mcpRoute.POST(f.mcpReq(token, { jsonrpc: '2.0', method: 'notifications/initialized' }));
   assert.equal(notifRes.status, 202);
 
-  // tools/list returns all 17 tools
+  // tools/list returns all 19 tools
   f.resetCalls();
   const toolsJson = await (await mcpRoute.POST(f.mcpReq(token, { jsonrpc: '2.0', id: 2, method: 'tools/list' }))).json();
-  assert.equal(toolsJson.result.tools.length, 17);
+  assert.equal(toolsJson.result.tools.length, 19);
 
   // Warm get_today_workout uses only 2 Firestore doc reads (settings + that day's split) and 0 auth reads!
   f.resetCalls();
@@ -665,4 +672,88 @@ test('chat-first live workout flow: start_workout -> log_workout_sets -> get_act
   assert.equal(discardRes.result.structuredContent.discarded, true);
   assert.equal(f.getDoc('users/owner/activeWorkouts/current'), null);
   assert.equal(f.firestoreReads(), 1);
+});
+
+test('MCP BCA tools list reports and compare progress with workout window correlation', async () => {
+  const f = await mcpFixture({ premium: true });
+  const tokenRoute = f.load('app/api/mcp/token+api');
+  const mcpRoute = f.load('app/api/mcp+api');
+  const { token } = await (await tokenRoute.POST(f.authReq('POST', {}))).json();
+
+  // Warm cache
+  f.resetCalls();
+  await mcpRoute.POST(f.mcpReq(token, { jsonrpc: '2.0', id: 0, method: 'ping' }));
+
+  // Seed two BCA reports spanning the fixture's 2026-12-10 workout
+  f.setDoc('users/owner/bcaReports/bca_1', {
+    version: 1,
+    reportDate: '2026-11-15',
+    machineBrand: 'InBody 270',
+    source: 'scan',
+    createdAt: 1794700800000,
+    updatedAt: 1794700800000,
+    metrics: {
+      weightKg: 76.0,
+      skeletalMuscleMassKg: 34.0,
+      bodyFatPercent: 21.5,
+      bodyFatMassKg: 16.3,
+      visceralFatLevel: 8,
+      inBodyScore: 76,
+    },
+  });
+  f.setDoc('users/owner/bcaReports/bca_2', {
+    version: 1,
+    reportDate: '2026-12-20',
+    machineBrand: 'InBody 270',
+    source: 'scan',
+    createdAt: 1797724800000,
+    updatedAt: 1797724800000,
+    metrics: {
+      weightKg: 75.1,
+      skeletalMuscleMassKg: 35.1,
+      bodyFatPercent: 19.0,
+      bodyFatMassKg: 14.3,
+      visceralFatLevel: 6,
+      inBodyScore: 81,
+    },
+  });
+
+  // 1. get_bca_reports returns reports newest-first
+  f.resetCalls();
+  const listRes = await mcpRoute.POST(f.mcpReq(token, {
+    jsonrpc: '2.0',
+    id: 10,
+    method: 'tools/call',
+    params: { name: 'get_bca_reports', arguments: { limit: 5 } },
+  }));
+  assert.equal(listRes.status, 200);
+  const listData = (await listRes.json()).result.structuredContent;
+  assert.equal(listData.count, 2);
+  assert.equal(listData.reports[0].id, 'bca_2');
+  assert.equal(listData.reports[1].id, 'bca_1');
+  assert.ok(f.calls() <= 10);
+
+  // 2. compare_bca_reports defaults to previous vs latest and correlates with workouts in window
+  f.resetCalls();
+  const cmpRes = await mcpRoute.POST(f.mcpReq(token, {
+    jsonrpc: '2.0',
+    id: 11,
+    method: 'tools/call',
+    params: { name: 'compare_bca_reports', arguments: {} },
+  }));
+  assert.equal(cmpRes.status, 200);
+  const cmpData = (await cmpRes.json()).result.structuredContent;
+  assert.equal(cmpData.ready, true);
+  assert.equal(cmpData.olderReport.id, 'bca_1');
+  assert.equal(cmpData.newerReport.id, 'bca_2');
+  assert.equal(cmpData.daysApart, 35);
+  const smm = cmpData.deltas.find((d: any) => d.key === 'skeletalMuscleMassKg');
+  assert.equal(smm.delta, 1.1);
+  assert.equal(smm.sentiment, 'positive');
+  const bf = cmpData.deltas.find((d: any) => d.key === 'bodyFatPercent');
+  assert.equal(bf.delta, -2.5);
+  assert.equal(bf.sentiment, 'positive');
+  assert.equal(cmpData.workoutSummary.workoutCount, 1);
+  assert.equal(cmpData.workoutSummary.totalVolumeKg, 1500);
+  assert.ok(f.calls() <= 10);
 });

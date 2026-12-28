@@ -6,6 +6,7 @@ import {DEFAULT_AI_COACH_MODEL} from '../backend/aiModels';
 import {listCoachConversations,saveCoachConversation} from '../backend/firebase/coachHistory';
 import {buildCoachContext,coachBlocks,coachId,decodeCoachConversation,encodeCoachConversation,MAX_COACH_MESSAGES,type CoachContext,type CoachConversation,type CoachMessage} from '../lib/coachConversation';
 import type {Session,TrainingGoal,WeightUnit,WorkoutRecord} from '../backend/contracts';
+import type {BcaReport} from '../lib/bca';
 
 export type CoachPalette={ink:string;muted:string;surface:string;surfaceAlt:string;line:string;blue:string;bg:string};
 type Launch={id:string;question:string;record:WorkoutRecord};
@@ -17,13 +18,13 @@ function mergeHistory(a:CoachConversation[],b:CoachConversation[]){const all=new
 function InlineText({text,color}:{text:string;color:string}){return <Text>{text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((part,index)=><Text key={index} style={{color,fontWeight:part.startsWith('**')?'800':undefined,...(part.startsWith('`')?{fontWeight:'700' as const}: {})}}>{part.startsWith('**')?part.slice(2,-2):part.startsWith('`')?part.slice(1,-1):part}</Text>)}</Text>;}
 function CoachReply({text,palette}:{text:string;palette:CoachPalette}){return <View style={{gap:9,width:'100%',minWidth:0}}>{coachBlocks(text).map((block,index)=><View key={index} style={{width:'100%',maxWidth:'100%',minWidth:0,flexDirection:'row',paddingLeft:block.indent*14,gap:8}}>{block.kind==='bullet'?<Text style={{color:palette.blue,width:20,fontWeight:'800',lineHeight:24,flexShrink:0}}>{block.marker}</Text>:null}<Text selectable style={[wrapLongText,{flex:1,minWidth:0,maxWidth:'100%',flexShrink:1,color:palette.ink,fontSize:block.kind==='heading'?17:15,lineHeight:24,fontWeight:block.kind==='heading'?'800':'400',marginTop:block.kind==='heading'&&index>0?8:0}]}><InlineText text={block.text} color={palette.ink}/></Text></View>)}</View>;}
 
-export function CoachScreen({uid,visible,palette,header,focusPlan,history,goal,unit,timeZone,isRest,now,launch,onBusyChange,requirePlus}:{uid:string;visible:boolean;palette:CoachPalette;header:React.ReactNode;focusPlan:Session|null;history:WorkoutRecord[];goal:TrainingGoal;unit:WeightUnit;timeZone:string;isRest:boolean;now:number;launch:Launch|null;onBusyChange:(busy:boolean)=>void;requirePlus:()=>Promise<boolean>}){
+export function CoachScreen({uid,visible,palette,header,focusPlan,history,bcaReports,goal,unit,timeZone,isRest,now,launch,onBusyChange,requirePlus}:{uid:string;visible:boolean;palette:CoachPalette;header:React.ReactNode;focusPlan:Session|null;history:WorkoutRecord[];bcaReports?:BcaReport[];goal:TrainingGoal;unit:WeightUnit;timeZone:string;isRest:boolean;now:number;launch:Launch|null;onBusyChange:(busy:boolean)=>void;requirePlus:()=>Promise<boolean>}){
  const [conversation,setConversation]=useState<CoachConversation|null>(null),[messages,setMessages]=useState<CoachMessage[]>([]),[input,setInput]=useState('');
  const [busy,setBusy]=useState(false),[error,setError]=useState(''),[pending,setPending]=useState<PendingTurn|null>(null),[saveError,setSaveError]=useState(''),[cacheError,setCacheError]=useState('');
  const [saved,setSaved]=useState<CoachConversation[]>([]),[drawer,setDrawer]=useState(false),[historyBusy,setHistoryBusy]=useState(false),[historyError,setHistoryError]=useState(''),[hasMore,setHasMore]=useState(false),[contextExpanded,setContextExpanded]=useState(false);
  const owner=useRef(uid),controller=useRef<AbortController|null>(null),sending=useRef(false),handledLaunch=useRef(''),historyCursor=useRef<Awaited<ReturnType<typeof listCoachConversations>>['cursor']>(null),savedRef=useRef<CoachConversation[]>([]),scroll=useRef<ScrollView|null>(null),nearBottom=useRef(true),cacheQueue=useRef(Promise.resolve());
  const contextDay=new Intl.DateTimeFormat('en-CA',{timeZone}).format(now);
- const liveContext=useMemo(()=>buildCoachContext({focusPlan,history,goal,unit,timeZone,isRest,now}),[focusPlan,history,goal,unit,timeZone,isRest,contextDay]);
+ const liveContext=useMemo(()=>buildCoachContext({focusPlan,history,bcaReports,goal,unit,timeZone,isRest,now}),[focusPlan,history,bcaReports,goal,unit,timeZone,isRest,contextDay]);
  const context=conversation?.context||pending?.context||liveContext;
  const currentOwner=(id:string)=>owner.current===id;
  const cache=(id:string,items:CoachConversation[])=>{cacheQueue.current=cacheQueue.current.catch(()=>{}).then(()=>AsyncStorage.setItem(cacheKey(id),JSON.stringify(items.slice(0,12).map(item=>({id:item.id,...encodeCoachConversation(item)}))))).then(()=>{if(currentOwner(id))setCacheError('');}).catch(()=>{if(currentOwner(id))setCacheError('Device storage is unavailable. Keep this chat open until it is saved to the cloud.');});};

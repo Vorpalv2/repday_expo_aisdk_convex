@@ -47,9 +47,40 @@ export async function askCoachQuestion(
  return readCoachStream(response as unknown as Response,options.onText||(()=>{}),options.signal);
 }
 
+import type { BcaParseResult, BcaReport, BcaWorkoutWindowSummary } from '../lib/bca';
+import type { TrainingGoal } from './contracts';
+
 export async function analyzeWorkoutNote(note: string) {
   return post<{ splits: { name: string; exercises: { name: string; sets: { weight?: number; reps: number }[] }[] }[] }>(
     '/api/analyze-workout',
     { note },
   );
+}
+
+export async function parseBcaReportImage(imageDataUrl: string) {
+  return post<BcaParseResult>('/api/bca/parse', { imageDataUrl });
+}
+
+export async function compareBcaReportsWithAI(payload: {
+  olderReport: BcaReport;
+  newerReport: BcaReport;
+  workoutSummary?: BcaWorkoutWindowSummary;
+  goal?: TrainingGoal;
+}) {
+  return post<{ summary: string; daysApart: number }>('/api/bca/compare', {
+    olderReport: {
+      id: payload.olderReport.id,
+      reportDate: payload.olderReport.reportDate,
+      machineBrand: payload.olderReport.machineBrand,
+      metrics: payload.olderReport.metrics,
+    },
+    newerReport: {
+      id: payload.newerReport.id,
+      reportDate: payload.newerReport.reportDate,
+      machineBrand: payload.newerReport.machineBrand,
+      metrics: payload.newerReport.metrics,
+    },
+    workoutSummary: payload.workoutSummary,
+    goal: payload.goal,
+  });
 }

@@ -25,6 +25,55 @@ service cloud.firestore {
         data.updatedAt is number && data.updatedAt >= data.createdAt &&
         data.revision is int && data.revision > 0;
     }
+    // Private Body Composition Analysis (BCA) reports:
+    // Collection: users/{uid}/bcaReports/{id} (owner-only read/write/delete)
+    // Fields: version (1), reportDate (YYYY-MM-DD), machineBrand? (<=60),
+    //   metrics (map: weightKg required 20..350 + optional bounded metrics & segmentalLean),
+    //   notes? (<=500), source ('scan'|'manual'), createdAt (>0, immutable), updatedAt (>=createdAt).
+    function optNum(m, key, min, max) {
+      return !(key in m) || (m[key] is number && m[key] >= min && m[key] <= max);
+    }
+    function optPosNum(m, key, max) {
+      return !(key in m) || (m[key] is number && m[key] > 0 && m[key] <= max);
+    }
+    function validBcaSegmentalLean(seg) {
+      return seg is map &&
+        seg.keys().hasOnly(['leftArmKg','rightArmKg','trunkKg','leftLegKg','rightLegKg']) &&
+        optPosNum(seg, 'leftArmKg', 100) &&
+        optPosNum(seg, 'rightArmKg', 100) &&
+        optPosNum(seg, 'trunkKg', 100) &&
+        optPosNum(seg, 'leftLegKg', 100) &&
+        optPosNum(seg, 'rightLegKg', 100);
+    }
+    function validBcaMetrics(m) {
+      return m is map &&
+        m.keys().hasOnly(['weightKg','skeletalMuscleMassKg','bodyFatMassKg','bodyFatPercent','bmi','bmrKcal','visceralFatLevel','totalBodyWaterL','proteinKg','mineralKg','inBodyScore','segmentalLean']) &&
+        m.keys().hasAll(['weightKg']) &&
+        m.weightKg is number && m.weightKg >= 20 && m.weightKg <= 350 &&
+        optNum(m, 'skeletalMuscleMassKg', 5, 120) &&
+        optNum(m, 'bodyFatMassKg', 1, 200) &&
+        optNum(m, 'bodyFatPercent', 2, 75) &&
+        optNum(m, 'bmi', 10, 80) &&
+        optNum(m, 'bmrKcal', 500, 6000) &&
+        optNum(m, 'visceralFatLevel', 1, 40) &&
+        optNum(m, 'totalBodyWaterL', 10, 120) &&
+        optNum(m, 'proteinKg', 2, 40) &&
+        optNum(m, 'mineralKg', 0.5, 15) &&
+        optNum(m, 'inBodyScore', 1, 120) &&
+        (!('segmentalLean' in m) || validBcaSegmentalLean(m.segmentalLean));
+    }
+    function validBcaReport(data) {
+      return data.keys().hasOnly(['version','reportDate','machineBrand','metrics','notes','source','createdAt','updatedAt']) &&
+        data.keys().hasAll(['version','reportDate','metrics','source','createdAt','updatedAt']) &&
+        data.version is int && data.version == 1 &&
+        data.reportDate is string && data.reportDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        (!('machineBrand' in data) || (data.machineBrand is string && data.machineBrand.size() <= 60)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
+        data.source is string && data.source in ['scan', 'manual'] &&
+        data.createdAt is number && data.createdAt > 0 &&
+        data.updatedAt is number && data.updatedAt >= data.createdAt &&
+        validBcaMetrics(data.metrics);
+    }
     match /planTemplates/{templateId} {
       allow get: if request.auth != null && templateId == 'catalog-v1' && resource.data.published == true;
       allow list, write: if false;
@@ -47,6 +96,13 @@ service cloud.firestore {
           request.resource.data.createdAt == resource.data.createdAt &&
           request.resource.data.updatedAt >= resource.data.updatedAt &&
           request.resource.data.revision == resource.data.revision + 1;
+      }
+      match /bcaReports/{id} {
+        allow read, delete: if owner(uid);
+        allow create: if owner(uid) && validBcaReport(request.resource.data);
+        allow update: if owner(uid) && validBcaReport(request.resource.data) &&
+          request.resource.data.createdAt == resource.data.createdAt &&
+          request.resource.data.updatedAt >= resource.data.updatedAt;
       }
       match /{kind}/{id} {
         allow read, delete: if owner(uid) && kind in ['settings','history','activeWorkouts','profilePhotos'];

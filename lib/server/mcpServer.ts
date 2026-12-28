@@ -3,6 +3,13 @@ import type { Move, Session, WorkoutRecord, WorkoutSettings } from '../../backen
 import { splitSessions, type SplitDocument } from '../../backend/firebase/splitCache';
 import { EXERCISES, type Exercise } from '../../data/exercises';
 import { activityWeek } from '../activityWeek';
+import {
+  compareBcaMetrics,
+  decodeBcaReport,
+  sortBcaReportsNewestFirst,
+  summarizeWorkoutsInWindow,
+  type BcaReport,
+} from '../bca';
 import { computePersonalBests } from '../personalBests';
 import {
   effectiveSessionIdForDayKey,
@@ -1490,6 +1497,108 @@ async function deleteWorkoutTool(uid: string, rawArgs: unknown, warmAuth: boolea
   };
 }
 
+async function loadBcaReports(uid: string, limit = 20): Promise<BcaReport[]> {
+  const rows = await queryDocuments(`users/${uid}`, 'bcaReports', {
+    orderByField: 'reportDate',
+    direction: 'DESCENDING',
+    limit,
+  });
+  const decoded = rows
+    .map(row => decodeBcaReport(row.id, row.data))
+    .filter((report): report is BcaReport => Boolean(report));
+  return sortBcaReportsNewestFirst(decoded);
+}
+
+const bcaReportsInput = z.object({
+  limit: z.number().int().min(1).max(20).optional(),
+});
+
+async function getBcaReportsTool(uid: string, rawArgs: unknown) {
+  const { limit = 10 } = bcaReportsInput.parse(rawArgs ?? {});
+  const reports = await loadBcaReports(uid, limit);
+  return {
+    count: reports.length,
+    reports: reports.map(report => ({
+      id: report.id,
+      reportDate: report.reportDate,
+      source: report.source,
+      machineBrand: report.machineBrand ?? null,
+      notes: report.notes ?? null,
+      metrics: report.metrics,
+    })),
+  };
+}
+
+const compareBcaInput = z.object({
+  olderReportId: z.string().min(1).max(200).optional(),
+  newerReportId: z.string().min(1).max(200).optional(),
+});
+
+async function compareBcaReportsTool(uid: string, rawArgs: unknown, warmAuth: boolean) {
+  const { olderReportId, newerReportId } = compareBcaInput.parse(rawArgs ?? {});
+  const [reports, cachedHistory] = await Promise.all([
+    loadBcaReports(uid, 20),
+    loadCachedHistory(uid, warmAuth),
+  ]);
+
+  if (reports.length < 2) {
+    return {
+      ready: false,
+      reportCount: reports.length,
+      message: 'At least 2 saved BCA reports are required to compare progress.',
+      latestReport: reports[0] ?? null,
+    };
+  }
+
+  let newer = newerReportId ? reports.find(r => r.id === newerReportId) : reports[0];
+  let older = olderReportId ? reports.find(r => r.id === olderReportId) : reports[1];
+
+  if (newerReportId && !newer) {
+    throw new ServerError(404, `Newer BCA report not found: ${newerReportId}`);
+  }
+  if (olderReportId && !older) {
+    throw new ServerError(404, `Older BCA report not found: ${olderReportId}`);
+  }
+  if (!older || !newer || older.id === newer.id) {
+    throw new ServerError(400, 'Please choose two distinct BCA reports to compare.');
+  }
+
+  // Ensure chronological order (older <= newer)
+  if (older.reportDate > newer.reportDate) {
+    [older, newer] = [newer, older];
+  }
+
+  const comparison = compareBcaMetrics(older, newer);
+  const workoutSummary = summarizeWorkoutsInWindow(
+    cachedHistory.records,
+    older.reportDate,
+    newer.reportDate,
+    cachedHistory.timeZone,
+  );
+
+  return {
+    ready: true,
+    weightUnit: cachedHistory.weightUnit,
+    timeZone: cachedHistory.timeZone,
+    olderReport: {
+      id: older.id,
+      reportDate: older.reportDate,
+      machineBrand: older.machineBrand ?? null,
+      metrics: older.metrics,
+    },
+    newerReport: {
+      id: newer.id,
+      reportDate: newer.reportDate,
+      machineBrand: newer.machineBrand ?? null,
+      metrics: newer.metrics,
+    },
+    daysApart: comparison.daysApart,
+    deltas: comparison.deltas,
+    workoutSummary,
+    note: 'All BCA mass metrics (weightKg, skeletalMuscleMassKg, bodyFatMassKg, segmentalLean) are stored in kilograms (kg). Use workoutSummary to correlate body composition shifts with actual training consistency and split volume.',
+  };
+}
+
 export const MCP_TOOLS = [
   {
     name: 'get_today_workout',
@@ -1766,6 +1875,31 @@ export const MCP_TOOLS = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   },
+  {
+    name: 'get_bca_reports',
+    description: 'List the user’s saved Body Composition Analysis (BCA / InBody / Tanita / Boditrax) reports newest-first, including weight (kg), skeletal muscle mass, body fat %, visceral fat, BMR, InBody score, and segmental lean muscle balance.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 20, description: 'Maximum number of BCA reports to return (default 10, max 20).' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+  },
+  {
+    name: 'compare_bca_reports',
+    description: 'Compare two saved Body Composition Analysis (BCA) reports (defaults to previous vs. latest if IDs are omitted), returning exact metric deltas (muscle gain, fat loss, visceral fat, BMR, InBody score) alongside Repday training consistency and split breakdown between those two dates.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        olderReportId: { type: 'string', description: 'Optional ID of the baseline BCA report (from get_bca_reports). Defaults to the second-newest report.' },
+        newerReportId: { type: 'string', description: 'Optional ID of the follow-up BCA report (from get_bca_reports). Defaults to the latest report.' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+  },
 ] as const;
 
 export const MCP_RESOURCES = [
@@ -1802,6 +1936,8 @@ async function runTool(uid: string, name: string, args: unknown, warmAuth: boole
     case 'finish_workout': return finishWorkoutTool(uid, args, warmAuth);
     case 'delete_workout': return deleteWorkoutTool(uid, args, warmAuth);
     case 'set_today_rest_day': return setTodayRestDayTool(uid, args);
+    case 'get_bca_reports': return getBcaReportsTool(uid, args);
+    case 'compare_bca_reports': return compareBcaReportsTool(uid, args, warmAuth);
     default: throw new ServerError(404, `Unknown MCP tool: ${name}`);
   }
 }
@@ -1835,7 +1971,7 @@ export async function handleMcpRpc(uid: string, rpc: JsonRpcRequest, options: { 
               tools: { listChanged: false },
               resources: { listChanged: false },
             },
-            instructions: 'Repday workout tracker MCP server. All stored weights are in kilograms (kg); check the user’s weightUnit when presenting values. Prefer get_today_workout (only 2 reads; accepts dayOffset 0 for today, 1 for tomorrow, -7..7) for checking any day’s split and exercises instead of list_splits, and use nameFilter on get_recent_workouts when filtering by split name. For live chat-based workout tracking, use start_workout → log_workout_sets (supports shorthand like setCount + weight while keeping planned reps) → get_active_workout → finish_workout. When start_workout returns, always show the user the full numbered list of all exercises in today’s split upfront (using formattedExerciseList) instead of feeding exercises one by one.',
+            instructions: 'Repday workout tracker MCP server. All stored weights and BCA mass metrics are in kilograms (kg); check the user’s weightUnit when presenting values. Prefer get_today_workout (only 2 reads; accepts dayOffset 0 for today, 1 for tomorrow, -7..7) for checking any day’s split and exercises instead of list_splits, and use nameFilter on get_recent_workouts when filtering by split name. Use get_bca_reports and compare_bca_reports to inspect body composition scans (InBody/Tanita/etc.) and correlate muscle/fat changes against training volume. For live chat-based workout tracking, use start_workout → log_workout_sets (supports shorthand like setCount + weight while keeping planned reps) → get_active_workout → finish_workout. When start_workout returns, always show the user the full numbered list of all exercises in today’s split upfront (using formattedExerciseList) instead of feeding exercises one by one.',
           },
         };
       }

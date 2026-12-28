@@ -1,4 +1,5 @@
 import type {Session,WorkoutRecord,TrainingGoal,WeightUnit} from '../backend/contracts';
+import {formatBcaCoachContext,type BcaReport} from './bca';
 
 export type CoachMessage={id:string;role:'user'|'assistant';text:string};
 export type CoachContext={title:string;text:string};
@@ -7,7 +8,7 @@ export const MAX_COACH_MESSAGES=40;
 export const MAX_COACH_CONTEXT=4000;
 export const coachId=()=>`${Date.now().toString(36)}-${Math.random().toString(36).slice(2,12)}`;
 const goals:Record<TrainingGoal,string>={strength:'Build strength',muscle:'Build muscle',fitness:'General fitness',endurance:'Improve endurance'};
-export function buildCoachContext({selectedWorkout,focusPlan,history,goal,unit,timeZone,isRest,now=Date.now()}:{selectedWorkout?:WorkoutRecord|null;focusPlan?:Session|null;history:WorkoutRecord[];goal:TrainingGoal;unit:WeightUnit;timeZone:string;isRest:boolean;now?:number}):CoachContext{
+export function buildCoachContext({selectedWorkout,focusPlan,history,bcaReports,goal,unit,timeZone,isRest,now=Date.now()}:{selectedWorkout?:WorkoutRecord|null;focusPlan?:Session|null;history:WorkoutRecord[];bcaReports?:BcaReport[];goal:TrainingGoal;unit:WeightUnit;timeZone:string;isRest:boolean;now?:number}):CoachContext{
  const date=(time:number)=>new Intl.DateTimeFormat('en-US',{timeZone,year:'numeric',month:'short',day:'numeric'}).format(time);
  const lines=[`Training goal: ${goals[goal]}`,`Display units: ${unit}; recorded loads and volume below are in kilograms.`,`Local date: ${date(now)} (${timeZone})`];
  if(selectedWorkout){
@@ -20,6 +21,8 @@ export function buildCoachContext({selectedWorkout,focusPlan,history,goal,unit,t
   lines.push(`Recent completed workouts available on this device (${recent.length}; not your full history):`);
   for(const record of recent)lines.push(`- ${date(record.startedAt)}: ${record.name}, ${record.sets} sets, ${Math.round(record.volume)} kg volume, ${Math.round(record.duration/60)} min`);
   if(!recent.length)lines.push('No completed workouts are loaded.');
+  const bcaText=bcaReports?.length?formatBcaCoachContext(bcaReports):'';
+  if(bcaText)lines.push(bcaText);
  }
  const raw=lines.join('\n');const marker='\n[Context shortened to fit the request.]';
  return {title:selectedWorkout?selectedWorkout.name:isRest?'Rest day':focusPlan?.name||'Your current training',text:raw.length>MAX_COACH_CONTEXT?raw.slice(0,MAX_COACH_CONTEXT-marker.length)+marker:raw};

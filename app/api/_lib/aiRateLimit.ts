@@ -1,7 +1,7 @@
 import { Ratelimit } from '@upstash/ratelimit';
 import { Redis } from '@upstash/redis';
 
-type AIFeature = 'coach' | 'workout-import';
+type AIFeature = 'coach' | 'workout-import' | 'bca-parse' | 'bca-compare';
 
 const firebaseApiKey = process.env.EXPO_PUBLIC_FIREBASE_API_KEY;
 const redisUrl = process.env.UPSTASH_REDIS_REST_URL;
@@ -24,6 +24,18 @@ const limiters: Record<AIFeature, Ratelimit> | null = redis
         redis,
         limiter: Ratelimit.slidingWindow(5, '1 h'),
         prefix: 'repday:ai:workout-import',
+      }),
+      // 20 BCA report photo scans per Plus user per rolling hour (supports importing past reports).
+      'bca-parse': new Ratelimit({
+        redis,
+        limiter: Ratelimit.slidingWindow(20, '1 h'),
+        prefix: 'repday:ai:bca-parse',
+      }),
+      // 30 BCA comparisons per Plus user per rolling hour.
+      'bca-compare': new Ratelimit({
+        redis,
+        limiter: Ratelimit.slidingWindow(30, '1 h'),
+        prefix: 'repday:ai:bca-compare',
       }),
     }
   : null;
