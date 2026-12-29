@@ -54,6 +54,25 @@ type StoredReminderHash = {
   lastSentDayKey?: string;
 };
 
+async function readReminderHash(
+  redis: NonNullable<ReturnType<typeof pushRedis>>,
+  key: string,
+): Promise<StoredReminderHash> {
+  // pushRedis() uses automaticDeserialization: false, so Upstash REST returns
+  // HGETALL as a flat [field, value, ...] array rather than a plain object.
+  const raw: unknown = await redis.hgetall(key);
+  if (!raw) return {};
+  if (Array.isArray(raw)) {
+    const out: Record<string, string> = {};
+    for (let i = 0; i + 1 < raw.length; i += 2) {
+      out[String(raw[i])] = String(raw[i + 1]);
+    }
+    return out as StoredReminderHash;
+  }
+  if (typeof raw === 'object') return raw as StoredReminderHash;
+  return {};
+}
+
 async function publishReminderJob(delivery: ReminderDelivery, scheduledAtMs: number) {
   const config = pushConfig();
   if (!config) throw new Error('Push is not configured.');
@@ -100,7 +119,7 @@ export async function scheduleWorkoutReminder(
   const redis = pushRedis();
   if (!redis) throw new Error('Workout reminders are temporarily unavailable.');
   const key = reminderKey(uid);
-  const existing = (await redis.hgetall<StoredReminderHash>(key)) ?? {};
+  const existing = await readReminderHash(redis, key);
   const nowMs = Date.now();
 
   const normalized = normalizeReminderConfig(input.config, input.config.enabled);
@@ -179,6 +198,8 @@ export async function scheduleWorkoutReminder(
     revision: String(revision),
     jobId,
     nextFireAt: String(next.fireAt),
+    // Explicit user reschedules should fire at the newly chosen time even if an earlier reminder fired today.
+    ...(!input.rearmOnlyIfMissing ? { lastSentDayKey: '' } : {}),
   });
   await redis.expire(key, REMINDER_TTL);
 
@@ -237,8 +258,8 @@ export async function deliverWorkoutReminder(delivery: ReminderDelivery): Promis
   if (!redis) return { status: 503, body: 'Unavailable' };
 
   const key = reminderKey(delivery.uid);
-  const stored = (await redis.hgetall<StoredReminderHash>(key)) ?? null;
-  if (!stored || stored.enabled !== '1') return { status: 200, body: 'Disabled' };
+  const stored = await readReminderHash(redis, key);
+  if (!stored.enabled || stored.enabled !== '1') return { status: 200, body: 'Disabled' };
   if (stored.jobId !== delivery.jobId || Number(stored.revision || 0) !== delivery.revision) {
     return { status: 200, body: 'Stale' };
   }
