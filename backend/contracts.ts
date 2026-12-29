@@ -1,4 +1,5 @@
 import type { PlanPreferences } from '../lib/trainingPlan';
+import type { WorkoutReminderConfig } from '../lib/workoutReminders';
 /** Domain shapes shared by the UI and every backend adapter. */
 export type AuthFlow = 'signIn' | 'signUp';
 export type WorkoutTheme = 'light' | 'dark' | 'cyberpunk' | 'platinum';
@@ -80,6 +81,8 @@ export type WorkoutSettings = {
   restPreferenceSeconds?: 60 | 90 | 120 | 180;
   weightUnit?: WeightUnit;
   remindersEnabled?: boolean;
+  workoutReminder?: WorkoutReminderConfig;
+  lastWorkoutDayKey?: string;
   allTimeWeight?: number;
   allTimeWorkouts?: number;
   allTimeSets?: number;
@@ -131,6 +134,7 @@ export interface WorkoutBackendBindings {
     restPreferenceSeconds: 60 | 90 | 120 | 180;
     weightUnit: WeightUnit;
     remindersEnabled: boolean;
+    workoutReminder?: WorkoutReminderConfig;
   }) => Promise<unknown>;
   saveScheduleOverrides: (args: { scheduleOverrides: Record<string, string | null> }) => Promise<unknown>;
   saveRestDay: (args: { dayKey: string; rest: boolean }) => Promise<unknown>;

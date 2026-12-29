@@ -25,6 +25,7 @@ import { stableSerialize } from '../../lib/stableSerialize';
 import { persistRestDay, persistScheduleOverrides } from './scheduleWrites';
 import { activityWeek } from '../../lib/activityWeek';
 import { restDayKey } from '../../lib/restDays';
+import { DEFAULT_WORKOUT_REMINDER, type WorkoutReminderConfig } from '../../lib/workoutReminders';
 import { mergeHistoryWeek, olderHistoryQuery, weekHistoryQuery } from './historyQueries';
 import type {
   WorkoutBackendBindings,
@@ -50,6 +51,7 @@ const makeInitialSettings = (uid: string): WorkoutSettings => ({
   restPreferenceSeconds: 90,
   weightUnit: 'kg',
   remindersEnabled: false,
+  workoutReminder: DEFAULT_WORKOUT_REMINDER,
 });
 const splitDocumentId = (clientId: string) => encodeURIComponent(clientId);
 const historyDocumentId = (clientId: string) => encodeURIComponent(clientId);
@@ -61,7 +63,7 @@ const aggregatePeriodKeys = (timestamp: number, timeZone: string) => {
 const savedSettingsKeys = [
   'initialized', 'weeklyPlan', 'restDays', 'autoRestNextDate', 'focusDraft',
   'selectedSessionId', 'country', 'timeZone', 'theme', 'liveSyncEnabled', 'activityDefaultCollapsed',
-  'trainingGoal', 'restPreferenceSeconds', 'weightUnit', 'remindersEnabled',
+  'trainingGoal', 'restPreferenceSeconds', 'weightUnit', 'remindersEnabled', 'workoutReminder',
 ] as const;
 const settingsSignature = (settings: Record<string, any>) => stableSerialize(
   Object.fromEntries(savedSettingsKeys.map((key) => [key, settings[key]])),
@@ -486,14 +488,21 @@ export function useWorkoutData({ uid, hasPlusAccess, now }: UseWorkoutDataOption
       transaction.set(historyRef, { clientId: item.id, data: item, startedAt: item.startedAt }, { merge: true });
       // Retries or updates of the same completed workout must not double count it.
       if (!existing.exists()) {
-        const keys = aggregatePeriodKeys(item.startedAt, settingsSnapshot.data()?.timeZone || 'Asia/Kolkata');
-        const currentKeys = aggregatePeriodKeys(Date.now(), settingsSnapshot.data()?.timeZone || 'Asia/Kolkata');
+        const tz = settingsSnapshot.data()?.timeZone || 'Asia/Kolkata';
+        const workoutDayKey = restDayKey(item.startedAt, tz);
+        const previousLastWorkoutDay = typeof settingsSnapshot.data()?.lastWorkoutDayKey === 'string'
+          ? settingsSnapshot.data()?.lastWorkoutDayKey
+          : '';
+        const nextLastWorkoutDay = workoutDayKey > previousLastWorkoutDay ? workoutDayKey : previousLastWorkoutDay;
+        const keys = aggregatePeriodKeys(item.startedAt, tz);
+        const currentKeys = aggregatePeriodKeys(Date.now(), tz);
         const sameWeek = settingsSnapshot.data()?.currentWeekKey === currentKeys.week;
         const sameMonth = settingsSnapshot.data()?.currentMonthKey === currentKeys.month;
         transaction.set(settingsRef, {
           allTimeWeight: increment(Number(item.volume) || 0),
           allTimeWorkouts: increment(1),
           allTimeSets: increment(Number(item.sets) || 0),
+          ...(nextLastWorkoutDay ? { lastWorkoutDayKey: nextLastWorkoutDay } : {}),
           currentWeekKey: currentKeys.week,
           currentWeekWeight: keys.week === currentKeys.week && sameWeek ? increment(Number(item.volume) || 0) : Number(item.volume) || 0,
           currentWeekWorkouts: keys.week === currentKeys.week && sameWeek ? increment(1) : 1,
@@ -591,7 +600,7 @@ export function useWorkoutData({ uid, hasPlusAccess, now }: UseWorkoutDataOption
     weeklyPlan: Record<number, string | null>; restDays: Record<string, boolean | 'auto'>; autoRestNextDate: string | null; focusDraft: any; selectedSessionId: string | null;
     country: string; timeZone: string; theme: 'light' | 'dark' | 'cyberpunk' | 'platinum'; liveSyncEnabled: boolean; activityDefaultCollapsed: boolean;
     trainingGoal: 'strength' | 'muscle' | 'fitness' | 'endurance'; restPreferenceSeconds: 60 | 90 | 120 | 180;
-    weightUnit: 'kg' | 'lb'; remindersEnabled: boolean;
+    weightUnit: 'kg' | 'lb'; remindersEnabled: boolean; workoutReminder?: WorkoutReminderConfig;
   }) => {
     if (!uid || !db) return;
     const value = settingsSignature({ ...settings, initialized: true });

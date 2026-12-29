@@ -40,8 +40,11 @@ export const deliverySchema = z.object({
 });
 export type Delivery = z.infer<typeof deliverySchema>;
 export const deviceKey = (uid: string, deviceId: string) => `repday:push:${uid}:${deviceId}`;
+export const reminderKey = (uid: string) => `repday:reminder:${uid}`;
 export const SUBSCRIPTION_TTL = 60 * 60 * 24 * 90;
+export const REMINDER_TTL = 60 * 60 * 24 * 120;
 export const ALERT_TTL_SECONDS = 60;
+export const REMINDER_ALERT_TTL_SECONDS = 60 * 60 * 4;
 
 // A stale schedule/cancel request must never overwrite a newer timer.
 export const UPDATE_TIMER = `
@@ -113,6 +116,33 @@ export async function purgePushSubscriptions(uid: string) {
     if (keys.length) await redis.del(...keys);
     cursor = next;
   } while (String(cursor) !== '0');
+  await redis.del(reminderKey(uid));
+}
+
+export async function listPushSubscriptions(uid: string): Promise<Array<{
+  key: string;
+  raw: string;
+  subscription: z.infer<typeof subscriptionSchema>;
+}>> {
+  const redis = pushRedis();
+  if (!redis) return [];
+  const results: Array<{ key: string; raw: string; subscription: z.infer<typeof subscriptionSchema> }> = [];
+  let cursor: string | number = '0';
+  do {
+    const [next, keys]: [string, string[]] = await redis.scan(cursor, { match: `repday:push:${uid}:*`, count: 100 });
+    for (const key of keys) {
+      const stored = await redis.hget<string>(key, 'subscription');
+      if (!stored) continue;
+      try {
+        const subscription = subscriptionSchema.parse(JSON.parse(stored));
+        results.push({ key, raw: stored, subscription });
+      } catch {
+        // Ignore malformed subscriptions
+      }
+    }
+    cursor = next;
+  } while (String(cursor) !== '0');
+  return results;
 }
 
 export async function authorizePush(request: Request): Promise<string | Response> {
@@ -156,14 +186,17 @@ export async function enqueueRestAlert(delivery: Delivery) {
     deduplicationId: delivery.timerId,
   });
 }
-export async function verifyPushDelivery(request: Request, body: string) {
+export async function verifyQStashDelivery(request: Request, body: string, path: string) {
   const config = pushConfig();
   const signature = request.headers.get('upstash-signature');
   if (!config || !signature) return false;
   try {
     return await new Receiver({ currentSigningKey: process.env.QSTASH_CURRENT_SIGNING_KEY!, nextSigningKey: process.env.QSTASH_NEXT_SIGNING_KEY! })
-      .verify({ signature, body, url: `${config.origin}/api/push/deliver` });
+      .verify({ signature, body, url: `${config.origin}${path}` });
   } catch { return false; }
+}
+export async function verifyPushDelivery(request: Request, body: string) {
+  return verifyQStashDelivery(request, body, '/api/push/deliver');
 }
 
 async function deliverPushRequest(endpoint: string, payload: Awaited<ReturnType<typeof buildPushPayload>>) {
@@ -198,6 +231,29 @@ export async function sendTestPush(subscription: z.infer<typeof subscriptionSche
       url: '/',
     }),
     options: { ttl: ALERT_TTL_SECONDS, urgency: 'high', topic: 'repday-rest-test' },
+  }, subscription, { subject: config.subject, publicKey: config.publicKey, privateKey: config.privateKey });
+  return deliverPushRequest(subscription.endpoint, payload);
+}
+
+export async function sendWorkoutReminderPush(
+  subscription: z.infer<typeof subscriptionSchema>,
+  details: { title: string; body: string; dayKey: string; test?: boolean },
+) {
+  const config = pushConfig();
+  if (!config) throw new Error('Push is not configured.');
+  const payload = await buildPushPayload({
+    data: JSON.stringify({
+      type: details.test ? 'workout-reminder-test' : 'workout-reminder',
+      title: details.title,
+      body: details.body,
+      dayKey: details.dayKey,
+      url: '/',
+    }),
+    options: {
+      ttl: details.test ? ALERT_TTL_SECONDS : REMINDER_ALERT_TTL_SECONDS,
+      urgency: 'normal',
+      topic: details.test ? 'repday-reminder-test' : 'repday-workout-reminder',
+    },
   }, subscription, { subject: config.subject, publicKey: config.publicKey, privateKey: config.privateKey });
   return deliverPushRequest(subscription.endpoint, payload);
 }

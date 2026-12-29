@@ -44,6 +44,16 @@ self.addEventListener('push', event => {
       });
       return;
     }
+    if (payload?.type === 'workout-reminder' || payload?.type === 'workout-reminder-test') {
+      await self.registration.showNotification(payload.title || 'Time to train', {
+        body: payload.body || 'Open Repday to start your workout.',
+        icon: '/icons/repday-192.png',
+        badge: '/icons/repday-192.png',
+        tag: payload.type === 'workout-reminder-test' ? 'repday-reminder-test' : `repday-workout-reminder-${payload.dayKey || 'today'}`,
+        data: { url: payload.url || '/' },
+      });
+      return;
+    }
     if (payload?.type !== 'rest-complete' || typeof payload.timerId !== 'string' || !Number.isFinite(payload.deadline)) return;
     const now = Date.now();
     if (payload.deadline > now + 5000 || payload.deadline < now - 60000) return;

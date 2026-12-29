@@ -17,11 +17,11 @@ function nextRevision() {
   return revision;
 }
 function unsupportedReason() {
-  if (!window.isSecureContext) return 'Rest alerts need a secure HTTPS connection.';
+  if (!window.isSecureContext) return 'Notifications need a secure HTTPS connection.';
   const ios = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const standalone = matchMedia('(display-mode: standalone)').matches || (navigator as Navigator & { standalone?: boolean }).standalone;
   if (ios && !standalone) return 'On iPhone or iPad, add Repday to your Home Screen, then open it there to enable alerts.';
-  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return 'This browser does not support rest notifications.';
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return 'This browser does not support push notifications.';
   return '';
 }
 async function api(path: string, token: string, body: unknown, method = 'POST', keepalive = false) {
@@ -35,7 +35,7 @@ async function api(path: string, token: string, body: unknown, method = 'POST', 
       if (data.code === 'invalid_subscription' || data.code === 'unsupported_push_service') {
         console.warn('[Rest alerts] Subscription validation failed:', data.code, data.fields);
       }
-      throw new Error(data.error || 'Could not update rest alerts.');
+      throw new Error(data.error || 'Could not update notifications.');
     }
   } finally { if (timeout) clearTimeout(timeout); }
 }
@@ -47,11 +47,11 @@ async function registerWorker() {
   const registration = await navigator.serviceWorker.register('/sw.js', { scope: '/', updateViaCache: 'none' });
   registration.update().catch(() => {});
   if (registration.active) return registration;
-  return Promise.race([navigator.serviceWorker.ready, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Rest alerts could not start. Reload and retry.')), 10000))]);
+  return Promise.race([navigator.serviceWorker.ready, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Alerts could not start. Reload and retry.')), 10000))]);
 }
 async function workerState(registration: ServiceWorkerRegistration, deadline: number | null, enabled: boolean) {
   const worker = registration.active;
-  if (!worker) throw new Error('Rest alerts could not start. Reload and retry.');
+  if (!worker) throw new Error('Alerts could not start. Reload and retry.');
   await new Promise<void>((resolve, reject) => {
     const channel = new MessageChannel();
     const timeout = setTimeout(() => { channel.port1.close(); reject(new Error('Could not update rest alerts. Reload and retry.')); }, 3000);
@@ -63,21 +63,26 @@ async function workerState(registration: ServiceWorkerRegistration, deadline: nu
   });
 }
 
-export function useRestPush({ uid, deadline }: RestPushOptions): RestPushController {
+export function useRestPush({ uid, deadline, keepSubscription = false }: RestPushOptions): RestPushController {
   const [enabled, setEnabled] = useState(false);
+  const [hasSubscription, setHasSubscription] = useState(false);
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
   const [status, setStatus] = useState('Enable a notification when your rest ends.');
   const [config, setConfig] = useState<{ configured: boolean; publicKey: string | null } | null>(null);
+  const [unsupported, setUnsupported] = useState('');
   const registrationRef = useRef<ServiceWorkerRegistration | null>(null);
   const tokenRef = useRef<string | null>(null);
   const deadlineRef = useRef(deadline);
+  const keepSubRef = useRef(keepSubscription);
   const queueRef = useRef<Promise<void>>(Promise.resolve());
   const generationRef = useRef(0);
   deadlineRef.current = deadline;
+  keepSubRef.current = keepSubscription;
 
   useEffect(() => {
     const reason = unsupportedReason();
+    setUnsupported(reason);
     if (reason) { setStatus(reason); return; }
     const controller = new AbortController();
     fetch('/api/push', { signal: controller.signal }).then(async response => {
@@ -92,19 +97,29 @@ export function useRestPush({ uid, deadline }: RestPushOptions): RestPushControl
   useEffect(() => {
     const generation = ++generationRef.current;
     setEnabled(false);
+    setHasSubscription(false);
     if (!uid || !config?.configured || unsupportedReason()) return;
     let disposed = false;
     let cleanupToken: string | null = null;
     const reconnect = async () => {
-      if (localStorage.getItem(preferenceKey(uid)) !== 'true') return;
+      const wantsRest = localStorage.getItem(preferenceKey(uid)) === 'true';
+      const wantsReminders = keepSubRef.current;
+      if (!wantsRest && !wantsReminders) return;
       if (Notification.permission !== 'granted') {
-        setStatus('Notifications are blocked. Allow them in your browser settings.'); return;
+        if (wantsRest) setStatus('Notifications are blocked. Allow them in your browser settings.');
+        return;
       }
-      setBusy(true);
+      if (wantsRest) setBusy(true);
       try {
         const registration = await registerWorker();
         const subscription = await registration.pushManager.getSubscription();
-        if (!subscription) { localStorage.removeItem(preferenceKey(uid)); setStatus('Enable rest alerts again on this device.'); return; }
+        if (!subscription) {
+          if (wantsRest) {
+            localStorage.removeItem(preferenceKey(uid));
+            setStatus('Enable rest alerts again on this device.');
+          }
+          return;
+        }
         const user = auth?.currentUser;
         if (!user || user.uid !== uid) return;
         const token = await user.getIdToken(); cleanupToken = token;
@@ -112,9 +127,15 @@ export function useRestPush({ uid, deadline }: RestPushOptions): RestPushControl
         await api('/api/push/subscription', token, { deviceId: deviceId(), subscription: subscription.toJSON() });
         if (disposed || generation !== generationRef.current) return;
         tokenRef.current = token; registrationRef.current = registration;
-        setEnabled(true); setStatus('Rest alerts on. Delivery may be delayed by your connection or phone settings.');
-      } catch (error) { if (!disposed) setStatus(error instanceof Error ? error.message : 'Could not reconnect rest alerts.'); }
-      finally { if (!disposed) setBusy(false); }
+        setHasSubscription(true);
+        if (wantsRest) {
+          setEnabled(true);
+          setStatus('Rest alerts on. Delivery may be delayed by your connection or phone settings.');
+        }
+      } catch (error) {
+        if (!disposed && wantsRest) setStatus(error instanceof Error ? error.message : 'Could not reconnect rest alerts.');
+      }
+      finally { if (!disposed && wantsRest) setBusy(false); }
     };
     void reconnect();
     return () => {
@@ -125,7 +146,7 @@ export function useRestPush({ uid, deadline }: RestPushOptions): RestPushControl
       if (registration) void workerState(registration, null, false).catch(() => {});
       if (token) void api('/api/push/timer', token, { deviceId: deviceId(), revision: nextRevision(), deadline: null }, 'POST', true).catch(() => {});
     };
-  }, [uid, config?.configured]);
+  }, [uid, config?.configured, keepSubscription]);
 
   useEffect(() => {
     if (!enabled || !uid) return;
@@ -152,6 +173,49 @@ export function useRestPush({ uid, deadline }: RestPushOptions): RestPushControl
     });
   }, [deadline, enabled, uid]);
 
+  const ensurePushSubscription = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
+    if (!uid) return { ok: false, error: 'Sign in again to enable notifications.' };
+    const reason = unsupportedReason();
+    if (reason) return { ok: false, error: reason };
+    let activeConfig = config;
+    if (!activeConfig) {
+      try {
+        const res = await fetch('/api/push');
+        if (res.ok) {
+          activeConfig = await res.json();
+          setConfig(activeConfig);
+        }
+      } catch {
+        // handled below
+      }
+    }
+    if (!activeConfig?.configured || !activeConfig.publicKey) {
+      return { ok: false, error: 'Push notifications are not available on this server yet.' };
+    }
+    try {
+      const permission = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+      if (permission !== 'granted') {
+        return { ok: false, error: 'Notifications were not enabled. Allow them in your browser settings.' };
+      }
+      const user = auth?.currentUser;
+      if (!user || user.uid !== uid) return { ok: false, error: 'Sign in again to enable notifications.' };
+      const token = await user.getIdToken(); tokenRef.current = token;
+      const registration = await registerWorker(); registrationRef.current = registration;
+      let subscription = await registration.pushManager.getSubscription();
+      if (!subscription) {
+        subscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: publicKeyBytes(activeConfig.publicKey),
+        });
+      }
+      await api('/api/push/subscription', token, { deviceId: deviceId(), subscription: subscription.toJSON() });
+      setHasSubscription(true);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : 'Could not enable notifications on this device.' };
+    }
+  }, [uid, config]);
+
   const toggle = useCallback(async () => {
     if (!uid || busy) return;
     const reason = unsupportedReason();
@@ -170,19 +234,24 @@ export function useRestPush({ uid, deadline }: RestPushOptions): RestPushControl
       const registration = await registerWorker(); registrationRef.current = registration;
       if (enabled) {
         await workerState(registration, null, false);
-        // Fence already queued scheduling calls before removing the subscription.
+        // Fence already queued scheduling calls before updating/removing the subscription.
         ++generationRef.current;
         await queueRef.current.catch(() => {});
-        await api('/api/push/subscription', token, { deviceId: deviceId() }, 'DELETE');
-        const subscription = await registration.pushManager.getSubscription();
-        if (subscription && !await subscription.unsubscribe()) throw new Error('Could not unsubscribe. Please retry.');
+        await api('/api/push/timer', token, { deviceId: deviceId(), revision: nextRevision(), deadline: null }).catch(() => {});
+        // Keep the browser push subscription alive if Workout Reminders are enabled!
+        if (!keepSubRef.current) {
+          await api('/api/push/subscription', token, { deviceId: deviceId() }, 'DELETE');
+          const subscription = await registration.pushManager.getSubscription();
+          if (subscription && !await subscription.unsubscribe()) throw new Error('Could not unsubscribe. Please retry.');
+          setHasSubscription(false);
+        }
         localStorage.removeItem(preferenceKey(uid)); setEnabled(false); setStatus('Rest alerts off.');
       } else {
         let subscription = await registration.pushManager.getSubscription();
         if (!subscription) subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: publicKeyBytes(config.publicKey) });
         await api('/api/push/subscription', token, { deviceId: deviceId(), subscription: subscription.toJSON() });
         await workerState(registration, deadlineRef.current, true);
-        localStorage.setItem(preferenceKey(uid), 'true'); setEnabled(true);
+        localStorage.setItem(preferenceKey(uid), 'true'); setEnabled(true); setHasSubscription(true);
         setStatus('Rest alerts on. Delivery may be delayed by your connection or phone settings.');
       }
     } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not update rest alerts.'); }
@@ -207,5 +276,15 @@ export function useRestPush({ uid, deadline }: RestPushOptions): RestPushControl
     }
   }, [uid, enabled, busy, testing]);
 
-  return { enabled, busy, testing, status, toggle, sendTest };
+  return {
+    enabled,
+    busy,
+    testing,
+    status,
+    hasSubscription,
+    unsupportedReason: unsupported,
+    toggle,
+    sendTest,
+    ensurePushSubscription,
+  };
 }
