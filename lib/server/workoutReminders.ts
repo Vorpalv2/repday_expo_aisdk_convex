@@ -265,7 +265,7 @@ async function publishReminderJob(delivery: ReminderDelivery, scheduledAtMs: num
   if (!config) throw new Error('Push is not configured.');
   const baseUrl = (process.env.QSTASH_URL || 'https://qstash.upstash.io').replace(/\/+$/, '');
   const destination = `${config.origin}/api/push/reminders/deliver`;
-  const response = await fetch(`${baseUrl}/v2/publish/${encodeURIComponent(destination)}`, {
+  const response = await fetch(`${baseUrl}/v2/publish/${destination}`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${process.env.QSTASH_TOKEN!}`,

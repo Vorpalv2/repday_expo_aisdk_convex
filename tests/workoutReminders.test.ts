@@ -247,7 +247,7 @@ test('deliverWorkoutReminder stays strictly within the hosted 10-subrequest budg
         pushedEndpoints.push(url);
         return new Response('', { status: 201 });
       }
-      if (url.startsWith('https://qstash.test.local/v2/publish/')) {
+      if (url === 'https://qstash.test.local/v2/publish/https://repday.expo.app/api/push/reminders/deliver') {
         qstashPublished = true;
         return new Response(JSON.stringify({ messageId: 'msg_next' }), { status: 200 });
       }
