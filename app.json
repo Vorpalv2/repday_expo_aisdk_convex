@@ -4,12 +4,13 @@
     "slug": "repday",
     "scheme": "repday",
     "version": "1.0.0",
+    "icon": "./public/icons/repday-login-512.png",
     "orientation": "portrait",
     "userInterfaceStyle": "light",
     "newArchEnabled": true,
     "web": {
       "output": "server",
-      "favicon": "./public/icons/repday-login-512.png"
+      "favicon": "./public/icons/repday-favicon-circle-256.png"
     },
     "splash": {
       "backgroundColor": "#eaf3fb"

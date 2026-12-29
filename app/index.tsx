@@ -272,6 +272,7 @@ const HEADER_ILLUSTRATIONS={
  search:require('../assets/header-mascot-search.png'),
  coach:require('../assets/header-mascot-coach.png'),
 } as const;
+const COACH_TAB_MASCOT=require('../assets/coach-tab-mascot.png');
 type HeaderArtKey=keyof typeof HEADER_ILLUSTRATIONS;
 function RouteHeader({title,art}:{title:string;art:HeaderArtKey}){
  return <View style={{height:78,marginBottom:12,borderRadius:16,backgroundColor:themePalettes[currentTheme].bg,overflow:'hidden',justifyContent:'center',paddingLeft:14,paddingRight:104}}>
@@ -983,7 +984,7 @@ function WorkoutApp({welcomeMessage,billing,workoutData}:{welcomeMessage?:string
    {[['Home','home'],['Progress','progress'],['Profile','profile'],['Search','search']].map(([label,icon])=><Pressable key={label} ref={label==='Progress'?progressTabRef:undefined} collapsable={false} accessibilityRole="button" accessibilityState={{selected:tab===label}} onPress={()=>setTab(label)} style={[styles.tabItem,{height:56},tab===label&&styles.tabSelected,tab===label&&{backgroundColor:"transparent"}]}><View style={[styles.tabIcon,{height:28}]}><Icon name={icon} color={tab===label?colors.blue:themeColor('#17191d')} size={tab===label?24:22} strokeWidth={2.7}/></View><Text style={[styles.tabLabel,{fontWeight:"700",color:themeColor('#17191d')},tab===label&&styles.tabLabelActive,tab===label&&{color:colors.blue,fontWeight:'800'}]}>{label}</Text></Pressable>)}
   </View>
   <Pressable accessibilityRole="button" accessibilityLabel="AI Coach" accessibilityState={{selected:tab==='Coach'}} onPress={()=>{if(billing.status?.premium||billing.status?.enforced===false)setTab('Coach');else openBilling();}} style={{width:60,height:60,borderRadius:30,backgroundColor:PLUS_GOLD.background,borderWidth:tab==='Coach'?2:0,borderColor:colors.ink,alignItems:"center",justifyContent:"center",elevation:8,shadowColor:PLUS_GOLD.border,shadowOpacity:.28,shadowRadius:12,shadowOffset:{width:0,height:5}}}>
-   <Icon name="coach" color={PLUS_GOLD.ink} size={35}/>{billing.status?<PlusBadge premium={billing.status.premium} compact/>:null}
+   <ExpoImage source={COACH_TAB_MASCOT} contentFit="contain" cachePolicy="memory-disk" style={{width:48,height:48}}/>{billing.status?<PlusBadge premium={billing.status.premium} compact/>:null}
   </Pressable>
  </View>
   {activeWorkout&&working&&(modal===null||modal==='workout'||modal==='activeExercise')&&<Pressable ref={workoutBannerRef} collapsable={false} accessibilityRole="button" accessibilityLabel={`Return to active workout: ${working.name}`} accessibilityHint={bannerRestActive?`Rest ${formatTime(restSeconds)} remaining. Opens your workout.`:'Opens your workout.'} accessibilityElementsHidden={modal!==null} importantForAccessibility={modal===null?'auto':'no-hide-descendants'} pointerEvents={modal===null?'auto':'none'} style={[styles.globalTimer,{backgroundColor:colors.blue,paddingHorizontal:18,paddingVertical:8,minHeight:70,opacity:modal===null?1:0}]} onPress={()=>{measureWorkoutBanner(()=>setModal('workout'));}}>{workoutBannerContent}</Pressable>}
