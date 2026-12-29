@@ -47,6 +47,7 @@ export interface BackendAuth {
   googleLinked: boolean;
   signIn: (email: string, password: string, flow: AuthFlow) => Promise<{ isNewUser: boolean; name?: string }>;
   signInWithGoogle: () => Promise<{ isNewUser: boolean; name?: string }>;
+  sendPasswordReset: (email: string) => Promise<void>;
   deleteAccount: (password?: string, onProgress?: (stage: string) => void) => Promise<void>;
   linkGoogleAccount: () => Promise<void>;
   signOut: () => Promise<void>;

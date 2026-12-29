@@ -35,6 +35,8 @@ async function configureGoogleSignIn() {
 async function getGoogleCredential() {
   const googleSignin = await configureGoogleSignIn();
   if (Platform.OS === 'android') await googleSignin.hasPlayServices();
+  // Clear cached Google selection so the OS account chooser lets users pick a different account.
+  await googleSignin.signOut().catch(() => {});
   const result = await googleSignin.signIn() as unknown as
     | { type: 'success'; data: { idToken: string | null } }
     | { type: 'cancelled' };

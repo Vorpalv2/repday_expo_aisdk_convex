@@ -3,10 +3,12 @@ import {
   createUserWithEmailAndPassword,
   getAdditionalUserInfo,
   onAuthStateChanged,
+  sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signOut as firebaseSignOut,
   type User,
 } from 'firebase/auth';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { StyleSheet, Text, View } from 'react-native';
 import { auth, isFirebaseConfigured } from './firebase/client';
 import { linkGoogleProvider, signInWithGoogleProvider } from './firebase/googleSignIn';
@@ -49,30 +51,76 @@ function FirebaseAuthBridge({ children }: React.PropsWithChildren) {
         const credential = flow === 'signUp'
           ? await createUserWithEmailAndPassword(auth, email, password)
           : await signInWithEmailAndPassword(auth, email, password);
+        if (credential.user.email) {
+          void AsyncStorage.setItem('repday.lastEmail', credential.user.email).catch(() => {});
+        }
         return { isNewUser: flow === 'signUp' || Boolean(getAdditionalUserInfo(credential)?.isNewUser), name: credential.user.displayName || credential.user.email?.split('@')[0]?.replace(/[._-]+/g, ' ') };
       } catch (error) {
         const code = (error as { code?: string }).code;
-        if (code === 'auth/email-already-in-use') throw new Error('An account already exists for this email.');
+        if (code === 'auth/email-already-in-use') throw new Error('An account already exists for this email. Sign in instead (or use Forgot password?).');
+        if (code === 'auth/invalid-email') throw new Error('Enter a valid email address.');
         if (code === 'auth/weak-password') throw new Error('Use a password with at least 8 characters.');
         if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
-          throw new Error('Check your email and password, then try again.');
+          throw new Error('Incorrect email or password. Double-check your details, use Forgot password?, or try Continue with Google.');
         }
-        throw error;
+        if (code === 'auth/too-many-requests') throw new Error('Too many sign-in attempts. Wait a few minutes or reset your password.');
+        if (code === 'auth/network-request-failed') throw new Error('No internet connection. Check your network and try again.');
+        if (code === 'auth/user-disabled') throw new Error('This account has been disabled. Contact support for help.');
+        throw new Error(flow === 'signIn' ? 'Couldn’t sign in right now. Please try again.' : 'Couldn’t create your account right now. Please try again.');
       }
     },
     signInWithGoogle: async () => {
       if (!auth) throw new Error('Firebase is not configured for this build.');
       try {
         const credential = await signInWithGoogleProvider(auth);
+        if (credential.user.email) {
+          void AsyncStorage.setItem('repday.lastEmail', credential.user.email).catch(() => {});
+        }
         return { isNewUser: Boolean(getAdditionalUserInfo(credential)?.isNewUser), name: credential.user.displayName || credential.user.email?.split('@')[0]?.replace(/[._-]+/g, ' ') };
       } catch (error) {
         const code = (error as { code?: string }).code;
-        if (code === 'auth/account-exists-with-different-credential' || code === 'auth/credential-already-in-use' || code === 'auth/email-already-in-use') {
-          throw new Error('An account already uses this email. Sign in with your email and password, then link Google from Profile.');
+        // If Firebase reports the Google provider is already linked on an already-authenticated user,
+        // recover cleanly instead of blocking sign-in.
+        if (code === 'auth/provider-already-linked') {
+          if (auth.currentUser) {
+            await auth.currentUser.reload().catch(() => {});
+            setUser(auth.currentUser);
+            setUserRevision((revision) => revision + 1);
+            return {
+              isNewUser: false,
+              name: auth.currentUser.displayName || auth.currentUser.email?.split('@')[0]?.replace(/[._-]+/g, ' '),
+            };
+          }
+          throw new Error('This Google account is already linked to a Repday account. Sign in with your email and password, or use Forgot password?.');
         }
-        if (code === 'auth/popup-closed-by-user') throw new Error('Google sign-in was cancelled.');
-        if (code === 'auth/unauthorized-domain') throw new Error('This website is not authorized for Google sign-in in Firebase.');
-        throw error;
+        if (code === 'auth/account-exists-with-different-credential' || code === 'auth/credential-already-in-use' || code === 'auth/email-already-in-use') {
+          throw new Error('An account already exists for this email. Sign in with your email and password (or use Forgot password?), then link Google from Profile.');
+        }
+        if (code === 'auth/popup-blocked') throw new Error('Your browser blocked the Google sign-in popup. Allow popups for Repday and try again.');
+        if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') throw new Error('Google sign-in was cancelled. Tap Continue with Google to try again.');
+        if (code === 'auth/unauthorized-domain') throw new Error('Google sign-in is not enabled on this domain yet. Use email and password instead.');
+        if (code === 'auth/network-request-failed') throw new Error('No internet connection. Check your network and try again.');
+        if (code === 'auth/too-many-requests') throw new Error('Too many sign-in attempts. Wait a few minutes and try again.');
+        if (code === 'auth/user-disabled') throw new Error('This account has been disabled. Contact support for help.');
+        throw new Error('Couldn’t sign in with Google right now. Try again or sign in with email and password.');
+      }
+    },
+    sendPasswordReset: async (email: string) => {
+      if (!auth) throw new Error('Firebase is not configured for this build.');
+      const trimmed = email.trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+        throw new Error('Enter a valid email address.');
+      }
+      try {
+        await sendPasswordResetEmail(auth, trimmed);
+      } catch (error) {
+        const code = (error as { code?: string }).code;
+        // Avoid revealing whether an email is registered (prevents account enumeration).
+        if (code === 'auth/user-not-found') return;
+        if (code === 'auth/invalid-email') throw new Error('Enter a valid email address.');
+        if (code === 'auth/too-many-requests') throw new Error('Too many reset attempts. Wait a few minutes and try again.');
+        if (code === 'auth/network-request-failed') throw new Error('No internet connection. Check your network and try again.');
+        throw new Error('Could not send the reset link right now. Please try again.');
       }
     },
     linkGoogleAccount: async () => {
@@ -86,20 +134,32 @@ function FirebaseAuthBridge({ children }: React.PropsWithChildren) {
         setUserRevision((revision) => revision + 1);
       } catch (error) {
         const code = (error as { code?: string }).code;
-        if (code === 'auth/credential-already-in-use' || code === 'auth/provider-already-linked') {
-          throw new Error('That Google account is already linked to a Repday account.');
+        if (code === 'auth/provider-already-linked') {
+          await auth.currentUser.reload().catch(() => {});
+          setUser(auth.currentUser);
+          setUserRevision((revision) => revision + 1);
+          return;
         }
-        if (code === 'auth/popup-closed-by-user') throw new Error('Google linking was cancelled.');
-        if (code === 'auth/unauthorized-domain') throw new Error('This website is not authorized for Google sign-in in Firebase.');
-        throw error;
+        if (code === 'auth/credential-already-in-use' || code === 'auth/email-already-in-use') {
+          throw new Error('That Google account is already linked to another Repday account.');
+        }
+        if (code === 'auth/popup-blocked') throw new Error('Your browser blocked the Google popup. Allow popups for Repday and try again.');
+        if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') throw new Error('Google linking was cancelled.');
+        if (code === 'auth/unauthorized-domain') throw new Error('Google linking is not enabled on this domain yet.');
+        if (code === 'auth/network-request-failed') throw new Error('No internet connection. Check your network and try again.');
+        throw new Error('Couldn’t link your Google account right now. Please try again.');
       }
     },
     signOut: async () => {
+      if (auth?.currentUser?.email) {
+        await AsyncStorage.setItem('repday.lastEmail', auth.currentUser.email).catch(() => {});
+      }
       if (auth) await firebaseSignOut(auth);
     },
     deleteAccount: async (password?: string, onProgress?: (stage: string) => void) => {
       if (!auth?.currentUser) throw new Error('Sign in before deleting your account.');
       await deleteFirebaseAccount(auth.currentUser, password, onProgress);
+      await AsyncStorage.removeItem('repday.lastEmail').catch(() => {});
     },
   }), [user, userRevision, isLoading]);
 

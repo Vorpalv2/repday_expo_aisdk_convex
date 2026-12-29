@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Animated, Dimensions, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Animated, Dimensions, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Image as ExpoImage } from 'expo-image';
 import Svg, { Path } from 'react-native-svg';
@@ -101,7 +101,7 @@ type SignInScreenProps = {
 };
 
 export function SignInScreen({ mode = 'auth', onAuthAttempt, onExistingUser, onNewUser, onOnboardingComplete }: SignInScreenProps) {
-  const { signIn, signInWithGoogle } = useBackendAuth();
+  const { signIn, signInWithGoogle, sendPasswordReset } = useBackendAuth();
   const [preferences, setPreferences] = useState<OnboardingPreferences>(INITIAL_PREFERENCES);
   const [preferencesLoaded, setPreferencesLoaded] = useState(false);
   const [step, setStep] = useState(0);
@@ -109,10 +109,15 @@ export function SignInScreen({ mode = 'auth', onAuthAttempt, onExistingUser, onN
   const [flow, setFlow] = useState<'signIn' | 'signUp'>('signIn');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [focusedInput, setFocusedInput] = useState<'email' | 'password' | null>(null);
+  const [focusedInput, setFocusedInput] = useState<'email' | 'password' | 'resetEmail' | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
+  const [resetOpen, setResetOpen] = useState(false);
+  const [resetEmail, setResetEmail] = useState('');
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetError, setResetError] = useState('');
+  const [resetSentTo, setResetSentTo] = useState<string | null>(null);
   const [selectingTimeZone, setSelectingTimeZone] = useState(false);
   const slide = useRef(new Animated.Value(0)).current;
   const alpha = useRef(new Animated.Value(1)).current;
@@ -125,7 +130,12 @@ export function SignInScreen({ mode = 'auth', onAuthAttempt, onExistingUser, onN
 
   useEffect(() => {
     let cancelled = false;
-    Promise.all([AsyncStorage.getItem('repday.onboardingComplete'), AsyncStorage.getItem('repday.onboardingPrefs'), AsyncStorage.getItem('repday.onboardingStep')]).then(([done, savedPrefs, savedStep]) => {
+    Promise.all([
+      AsyncStorage.getItem('repday.onboardingComplete'),
+      AsyncStorage.getItem('repday.onboardingPrefs'),
+      AsyncStorage.getItem('repday.onboardingStep'),
+      AsyncStorage.getItem('repday.lastEmail'),
+    ]).then(([done, savedPrefs, savedStep, lastEmail]) => {
       if (cancelled) return;
       if (done === 'true') setOnboardingComplete(true);
       else setOnboardingComplete(false);
@@ -133,6 +143,9 @@ export function SignInScreen({ mode = 'auth', onAuthAttempt, onExistingUser, onN
         try { setPreferences({ ...INITIAL_PREFERENCES, ...JSON.parse(savedPrefs) }); } catch { /* Ignore an invalid draft. */ }
       }
       if (savedStep && Number.isInteger(Number(savedStep))) setStep(Math.max(0, Math.min(lastStep, Number(savedStep))));
+      if (lastEmail && lastEmail.trim()) {
+        setEmail((current) => current || lastEmail.trim());
+      }
       setPreferencesLoaded(true);
     }).catch(() => { if (!cancelled) { setOnboardingComplete(false); setPreferencesLoaded(true); } });
     return () => { cancelled = true; };
@@ -200,10 +213,9 @@ export function SignInScreen({ mode = 'auth', onAuthAttempt, onExistingUser, onN
         onNewUser?.(result.name);
       } else onExistingUser?.(result.name);
     } catch (cause) {
-      const detail = cause instanceof Error ? cause.message.toLowerCase() : '';
-      if (flow === 'signUp' && /(already exists|already registered|account.*exists|email.*taken)/.test(detail)) setError('An account already exists for this email. Sign in instead.');
-      else if (flow === 'signUp' && detail.includes('password')) setError('Use a password with at least 8 characters.');
-      else setError(flow === 'signIn' ? 'Check your email and password, then try again.' : 'Couldn’t create your account. Check your details and try again.');
+      const msg = cause instanceof Error ? cause.message : '';
+      if (msg && !/^firebase:/i.test(msg)) setError(msg);
+      else setError(flow === 'signIn' ? 'Incorrect email or password. Try again or use Forgot password?.' : 'Couldn’t create your account. Check your details and try again.');
     } finally { setBusy(false); }
   };
 
@@ -229,6 +241,33 @@ export function SignInScreen({ mode = 'auth', onAuthAttempt, onExistingUser, onN
     }
     catch (cause) { setError(cause instanceof Error ? cause.message : 'Couldn’t sign in with Google. Try again.'); }
     finally { setGoogleBusy(false); }
+  };
+
+  const openForgotPassword = () => {
+    setResetEmail(email.trim());
+    setResetError('');
+    setResetSentTo(null);
+    setResetOpen(true);
+  };
+
+  const submitPasswordReset = async () => {
+    if (resetBusy) return;
+    const target = resetEmail.trim();
+    if (!target) {
+      setResetError('Enter your email address.');
+      return;
+    }
+    setResetError('');
+    setResetBusy(true);
+    try {
+      await sendPasswordReset(target);
+      setResetSentTo(target);
+      if (!email.trim()) setEmail(target);
+    } catch (cause) {
+      setResetError(cause instanceof Error ? cause.message : 'Could not send reset link. Try again.');
+    } finally {
+      setResetBusy(false);
+    }
   };
 
   const selectedOption = (selected: boolean) => [styles.choice, { borderColor: selected ? palette.blue : palette.border, backgroundColor: selected ? palette.soft : palette.surface }, selected && { borderWidth: 2 }];
@@ -309,6 +348,11 @@ export function SignInScreen({ mode = 'auth', onAuthAttempt, onExistingUser, onN
                 <TextInput value={email} onChangeText={setEmail} onFocus={() => setFocusedInput('email')} onBlur={() => setFocusedInput(current => current === 'email' ? null : current)} style={[styles.input, { color: palette.ink, backgroundColor: palette.surface, borderColor: focusedInput === 'email' ? '#000' : palette.border }, Platform.OS === 'web' && { outlineStyle: 'solid', outlineWidth: 0, outlineColor: 'transparent' }]} placeholder="you@example.com" placeholderTextColor={palette.muted} keyboardType="email-address" autoCapitalize="none" autoCorrect={false} textContentType="emailAddress" returnKeyType="next" />
                 <Text style={[styles.label, { color: palette.muted }]}>PASSWORD</Text>
                 <TextInput value={password} onChangeText={setPassword} onFocus={() => setFocusedInput('password')} onBlur={() => setFocusedInput(current => current === 'password' ? null : current)} style={[styles.input, { color: palette.ink, backgroundColor: palette.surface, borderColor: focusedInput === 'password' ? '#000' : palette.border }, Platform.OS === 'web' && { outlineStyle: 'solid', outlineWidth: 0, outlineColor: 'transparent' }]} placeholder="At least 8 characters" placeholderTextColor={palette.muted} secureTextEntry textContentType={flow === 'signIn' ? 'password' : 'newPassword'} onSubmitEditing={submit} returnKeyType="done" />
+                {flow === 'signIn' && (
+                  <Pressable accessibilityRole="button" accessibilityLabel="Forgot password" onPress={openForgotPassword} hitSlop={6} style={{ alignSelf: 'flex-end', marginTop: 6 }}>
+                    <Text style={{ fontSize: 13, fontWeight: '700', color: palette.blue }}>Forgot password?</Text>
+                  </Pressable>
+                )}
                 </View>
                 {!!error && <Text style={styles.error}>{error}</Text>}
                 <Pressable accessibilityRole="button" accessibilityLabel={flow === 'signIn' ? 'Sign in' : 'Create account'} style={[styles.primary, styles.authPrimary, { backgroundColor: palette.ink }, (busy || !email.trim() || !password) && styles.disabled]} onPress={submit} disabled={busy || !email.trim() || !password}>
@@ -323,6 +367,62 @@ export function SignInScreen({ mode = 'auth', onAuthAttempt, onExistingUser, onN
                 <Text style={[styles.switchText, { color: palette.muted }]}>{flow === 'signIn' ? 'New to Repday? ' : 'Already have an account? '}<Text style={{ color: palette.blue, fontWeight: '800' }}>{flow === 'signIn' ? 'Create an account' : 'Sign in'}</Text></Text>
               </Pressable>
             </ScrollView>
+            <Modal visible={resetOpen} transparent animationType="fade" statusBarTranslucent onRequestClose={() => !resetBusy && setResetOpen(false)}>
+              <View style={{ flex: 1, backgroundColor: 'rgba(15, 20, 28, 0.55)', alignItems: 'center', justifyContent: 'center', padding: 20 }}>
+                <Pressable accessibilityRole="button" accessibilityLabel="Close password reset" onPress={() => !resetBusy && setResetOpen(false)} style={StyleSheet.absoluteFill} />
+                <View accessibilityViewIsModal style={{ width: '100%', maxWidth: 420, borderRadius: 24, padding: 22, backgroundColor: palette.surface, borderWidth: 1, borderColor: palette.border }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+                    <Text style={{ fontSize: 21, fontWeight: '900', color: palette.ink }}>Reset password</Text>
+                    <Pressable accessibilityRole="button" accessibilityLabel="Close" disabled={resetBusy} onPress={() => setResetOpen(false)} style={{ width: 34, height: 34, borderRadius: 17, backgroundColor: palette.soft, alignItems: 'center', justifyContent: 'center' }}>
+                      <Text style={{ fontSize: 20, fontWeight: '700', color: palette.ink }}>×</Text>
+                    </Pressable>
+                  </View>
+                  {resetSentTo ? (
+                    <View style={{ gap: 14 }}>
+                      <View style={{ padding: 14, borderRadius: 16, backgroundColor: palette.soft, borderWidth: 1, borderColor: palette.border }}>
+                        <Text style={{ fontSize: 14, lineHeight: 20, fontWeight: '700', color: palette.ink }}>
+                          Check your inbox
+                        </Text>
+                        <Text style={{ fontSize: 13, lineHeight: 19, color: palette.muted, marginTop: 4 }}>
+                          If an email/password account exists for {resetSentTo}, we’ve sent a password reset link. Check your spam folder if you don’t see it within a minute.
+                        </Text>
+                      </View>
+                      <Pressable accessibilityRole="button" onPress={() => setResetOpen(false)} style={[styles.primary, { backgroundColor: palette.ink }]}>
+                        <Text style={[styles.primaryText, { color: palette.bg }]}>Back to sign in</Text>
+                      </Pressable>
+                    </View>
+                  ) : (
+                    <View style={{ gap: 12 }}>
+                      <Text style={{ fontSize: 13, lineHeight: 19, color: palette.muted }}>
+                        Enter your account email and we’ll email you a link to set a new password. If you signed up with Google, use Continue with Google instead.
+                      </Text>
+                      <View>
+                        <Text style={[styles.label, { color: palette.muted }]}>EMAIL</Text>
+                        <TextInput
+                          value={resetEmail}
+                          onChangeText={(value) => { setResetEmail(value); if (resetError) setResetError(''); }}
+                          onFocus={() => setFocusedInput('resetEmail')}
+                          onBlur={() => setFocusedInput((current) => (current === 'resetEmail' ? null : current))}
+                          style={[styles.input, { color: palette.ink, backgroundColor: palette.surface, borderColor: focusedInput === 'resetEmail' ? palette.ink : palette.border }, Platform.OS === 'web' && { outlineStyle: 'solid', outlineWidth: 0, outlineColor: 'transparent' }]}
+                          placeholder="you@example.com"
+                          placeholderTextColor={palette.muted}
+                          keyboardType="email-address"
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                          textContentType="emailAddress"
+                          returnKeyType="done"
+                          onSubmitEditing={() => void submitPasswordReset()}
+                        />
+                      </View>
+                      {!!resetError && <Text style={styles.error}>{resetError}</Text>}
+                      <Pressable accessibilityRole="button" disabled={resetBusy || !resetEmail.trim()} onPress={() => void submitPasswordReset()} style={[styles.primary, { backgroundColor: palette.ink, marginTop: 4 }, (resetBusy || !resetEmail.trim()) && styles.disabled]}>
+                        {resetBusy ? <ActivityIndicator color={palette.bg} /> : <Text style={[styles.primaryText, { color: palette.bg }]}>Send reset link</Text>}
+                      </Pressable>
+                    </View>
+                  )}
+                </View>
+              </View>
+            </Modal>
           </>}
         </View>
       </KeyboardAvoidingView>
