@@ -49,7 +49,11 @@ self.addEventListener('push', event => {
         body: payload.body || 'Open Repday to start your workout.',
         icon: '/icons/repday-192.png',
         badge: '/icons/repday-192.png',
-        tag: payload.type === 'workout-reminder-test' ? 'repday-reminder-test' : `repday-workout-reminder-${payload.dayKey || 'today'}`,
+        tag: payload.type === 'workout-reminder-test' ? `repday-reminder-test-${payload.sentAt || Date.now()}` : `repday-workout-reminder-${payload.dayKey || 'today'}`,
+        renotify: true,
+        silent: false,
+        vibrate: [200, 100, 200],
+        timestamp: typeof payload.sentAt === 'number' ? payload.sentAt : Date.now(),
         data: { url: payload.url || '/' },
       });
       return;

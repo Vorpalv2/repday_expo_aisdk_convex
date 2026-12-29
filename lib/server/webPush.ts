@@ -247,11 +247,12 @@ export async function sendWorkoutReminderPush(
       title: details.title,
       body: details.body,
       dayKey: details.dayKey,
+      sentAt: Date.now(),
       url: '/',
     }),
     options: {
       ttl: details.test ? ALERT_TTL_SECONDS : REMINDER_ALERT_TTL_SECONDS,
-      urgency: 'normal',
+      urgency: 'high',
       topic: details.test ? 'repday-reminder-test' : 'repday-workout-reminder',
     },
   }, subscription, { subject: config.subject, publicKey: config.publicKey, privateKey: config.privateKey });
