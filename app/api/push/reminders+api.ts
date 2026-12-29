@@ -18,7 +18,7 @@ export async function POST(request: Request) {
 
   try {
     if (parsed.action === 'test') {
-      const result = await sendTestWorkoutReminder(uid);
+      const result = await sendTestWorkoutReminder(uid, parsed.deviceId);
       return Response.json({ ok: true, sent: result.sent });
     }
 
@@ -30,6 +30,7 @@ export async function POST(request: Request) {
       config: parsed.config,
       timeZone: parsed.timeZone || 'Asia/Kolkata',
       weeklyPlan: parsed.weeklyPlan,
+      splitNames: parsed.splitNames,
       rearmOnlyIfMissing: parsed.action === 'rearm',
     });
     return Response.json(result);

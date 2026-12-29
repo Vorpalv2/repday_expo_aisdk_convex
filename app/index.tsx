@@ -541,11 +541,12 @@ function WorkoutApp({welcomeMessage,billing,workoutData}:{welcomeMessage?:string
  useEffect(()=>{if(!storageReady||!activeDataHydrated||!isAuthenticated||!remoteSettings?.userId||cloudOwnerId!==remoteSettings.userId)return;if(skipNextSettingsAutosave.current){skipNextSettingsAutosave.current=false;return;}saveSettingsCloud({weeklyPlan,restDays,autoRestNextDate,focusDraft,selectedSessionId:selected,country,timeZone,theme,liveSyncEnabled:remoteSettings.liveSyncEnabled!==false,activityDefaultCollapsed,trainingGoal,restPreferenceSeconds,weightUnit,remindersEnabled,workoutReminder}).then(async()=>{if(pendingOnboardingPreferences){await AsyncStorage.removeItem('repday.onboardingPrefsPendingSync');setPendingOnboardingPreferences(null);}}).catch(()=>{});},[weeklyPlan,restDays,autoRestNextDate,focusDraft,selected,isAuthenticated,remoteSettings?.userId,remoteSettings?.liveSyncEnabled,cloudOwnerId,saveSettingsCloud,storageReady,activeDataHydrated,pendingOnboardingPreferences]);
  useEffect(()=>{
   if(!isAuthenticated||!activeDataHydrated||!user?.uid||!workoutReminder.enabled)return;
-  const sig=JSON.stringify({uid:user.uid,workoutReminder,timeZone,weeklyPlan});
+  const splitNames=Object.fromEntries(sessions.map(s=>[s.id,s.name]));
+  const sig=JSON.stringify({uid:user.uid,workoutReminder,timeZone,weeklyPlan,splitNames});
   if(lastReminderSyncRef.current===sig)return;
   lastReminderSyncRef.current=sig;
-  void billingRequest('/api/push/reminders',{action:'rearm',config:workoutReminder,timeZone,weeklyPlan}).catch(()=>{});
- },[isAuthenticated,activeDataHydrated,user?.uid,workoutReminder,timeZone,weeklyPlan]);
+  void billingRequest('/api/push/reminders',{action:'rearm',config:workoutReminder,timeZone,weeklyPlan,splitNames}).catch(()=>{});
+ },[isAuthenticated,activeDataHydrated,user?.uid,workoutReminder,timeZone,weeklyPlan,sessions]);
  useEffect(()=>{if(storageReady)AsyncStorage.setItem('repday.theme',theme).catch(()=>{});},[theme,storageReady]);
  useEffect(()=>{if(storageReady){AsyncStorage.setItem('repday.country',country).catch(()=>{});AsyncStorage.setItem('repday.timeZone',timeZone).catch(()=>{});}},[country,timeZone,storageReady]);
  useEffect(()=>{if(storageReady)AsyncStorage.setItem('repday.weeklyPlan',JSON.stringify(weeklyPlan)).catch(()=>{});},[weeklyPlan,storageReady]);
@@ -650,8 +651,9 @@ function WorkoutApp({welcomeMessage,billing,workoutData}:{welcomeMessage?:string
    if(isAuthenticated){
     const activeTz=displayedSettings.timeZone;
     const activePlan=displayedSettings.weeklyPlan;
-    lastReminderSyncRef.current=JSON.stringify({uid:user?.uid??'',workoutReminder:next,timeZone:activeTz,weeklyPlan:activePlan});
-    await billingRequest('/api/push/reminders',{action:'schedule',config:next,timeZone:activeTz,weeklyPlan:activePlan});
+    const splitNames=Object.fromEntries(sessions.map(s=>[s.id,s.name]));
+    lastReminderSyncRef.current=JSON.stringify({uid:user?.uid??'',workoutReminder:next,timeZone:activeTz,weeklyPlan:activePlan,splitNames});
+    await billingRequest('/api/push/reminders',{action:'schedule',config:next,timeZone:activeTz,weeklyPlan:activePlan,splitNames});
    }
    setModal(null);
    notifyToast(next.enabled?`Workout reminder set for ${formatReminderTime(next.time)}`:'Workout reminders turned off');
@@ -672,7 +674,8 @@ function WorkoutApp({welcomeMessage,billing,workoutData}:{welcomeMessage?:string
      return;
     }
    }
-   await billingRequest('/api/push/reminders',{action:'test'});
+   const currentDeviceId=Platform.OS==='web'&&typeof localStorage!=='undefined'?localStorage.getItem('repday.push.device')??undefined:undefined;
+   await billingRequest('/api/push/reminders',{action:'test',...(currentDeviceId?{deviceId:currentDeviceId}:{})});
    notifyToast('Test reminder sent — you should see a notification in a few seconds.');
   }catch(error){
    notifyToast(error instanceof Error?error.message:'Could not send test reminder.');

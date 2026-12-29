@@ -129,3 +129,148 @@ test('formatReminderTime, formatReminderSummary, and preview formatting', () => 
   );
   assert.equal(preview, 'Tomorrow at 7:30 AM');
 });
+
+test('deliverWorkoutReminder stays strictly within the hosted 10-subrequest budget with 6 devices', async () => {
+  const { generateKeyPairSync } = await import('node:crypto');
+  const { privateKey: rsaKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const ecPair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const pubJwk = await crypto.subtle.exportKey('jwk', ecPair.publicKey);
+  const privJwk = await crypto.subtle.exportKey('jwk', ecPair.privateKey);
+  const rawPub = new Uint8Array(await crypto.subtle.exportKey('raw', ecPair.publicKey));
+  const vapidPub = Buffer.from(rawPub).toString('base64url');
+  const vapidPriv = privJwk.d!;
+  assert.ok(pubJwk.x && vapidPriv);
+
+  const clientEc = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const p256dh = Buffer.from(await crypto.subtle.exportKey('raw', clientEc.publicKey)).toString('base64url');
+  const authSecret = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString('base64url');
+
+  const prevEnv = { ...process.env };
+  const origFetch = globalThis.fetch;
+  try {
+    process.env.EXPO_PUBLIC_FIREBASE_PROJECT_ID = 'test-proj';
+    process.env.FIREBASE_ADMIN_SERVICE_ACCOUNT = JSON.stringify({
+      project_id: 'test-proj',
+      client_email: 'svc@test-proj.iam.gserviceaccount.com',
+      private_key: rsaKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    });
+    process.env.UPSTASH_REDIS_REST_URL = 'https://redis.test.local';
+    process.env.UPSTASH_REDIS_REST_TOKEN = 'redis-token';
+    process.env.QSTASH_TOKEN = 'qstash-token';
+    process.env.QSTASH_URL = 'https://qstash.test.local';
+    process.env.QSTASH_CURRENT_SIGNING_KEY = 'sig1';
+    process.env.QSTASH_NEXT_SIGNING_KEY = 'sig2';
+    process.env.WEB_PUSH_ORIGIN = 'https://repday.expo.app';
+    process.env.WEB_PUSH_PUBLIC_KEY = vapidPub;
+    process.env.WEB_PUSH_PRIVATE_KEY = vapidPriv;
+    process.env.WEB_PUSH_SUBJECT = 'mailto:test@example.com';
+
+    const uid = 'user-budget-test';
+    const jobId = '11111111-1111-4111-8111-111111111111';
+    const revision = 1798550000000;
+    const fireAt = Date.now() - 1000;
+
+    // Simulate 6 push devices in Redis (including 4 older Apple devices + 2 newer devices).
+    const sixDevices = Array.from({ length: 6 }, (_, i) => [
+      `repday:push:${uid}:dev-${i}`,
+      JSON.stringify({
+        endpoint: `https://web.push.apple.com/token-${i}`,
+        expirationTime: null,
+        keys: { p256dh, auth: authSecret },
+      }),
+      1000000 + i * 1000000,
+    ]);
+
+    let calls = 0;
+    const pushedEndpoints: string[] = [];
+    let qstashPublished = false;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls += 1;
+      if (calls > 10) throw new Error(`Too many subrequests (${calls}) by single Worker invocation.`);
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+      if (url === 'https://redis.test.local') {
+        const body = JSON.parse(String(init?.body || '[]')) as string[];
+        const script = body[1] || '';
+        if (script.includes('SCAN')) {
+          return new Response(JSON.stringify({
+            result: [
+              [
+                'enabled', '1',
+                'time', '07:30',
+                'mode', 'weeklyPlan',
+                'days', '[0,1,2,3,4]',
+                'skipIfWorkedOutToday', '1',
+                'timeZone', 'Asia/Kolkata',
+                'splitNames', JSON.stringify({ push: 'Push Day' }),
+                'revision', String(revision),
+                'jobId', jobId,
+                'nextFireAt', String(fireAt),
+                'lastSentDayKey', '',
+              ],
+              sixDevices,
+            ],
+          }));
+        }
+        return new Response(JSON.stringify({ result: 'OK' }));
+      }
+      if (url === 'https://oauth2.googleapis.com/token') {
+        return new Response(JSON.stringify({ access_token: 'mock-token', expires_in: 3600 }));
+      }
+      if (url.startsWith('https://firestore.googleapis.com/')) {
+        return new Response(JSON.stringify({
+          name: `projects/test-proj/databases/(default)/documents/users/${uid}/settings/main`,
+          fields: {
+            timeZone: { stringValue: 'Asia/Kolkata' },
+            remindersEnabled: { booleanValue: true },
+            weeklyPlan: {
+              mapValue: {
+                fields: Object.fromEntries([0, 1, 2, 3, 4, 5, 6].map(d => [String(d), { stringValue: 'push' }])),
+              },
+            },
+            workoutReminder: {
+              mapValue: {
+                fields: {
+                  enabled: { booleanValue: true },
+                  time: { stringValue: '07:30' },
+                  mode: { stringValue: 'weeklyPlan' },
+                  days: { arrayValue: { values: [0, 1, 2, 3, 4].map(d => ({ integerValue: String(d) })) } },
+                  skipIfWorkedOutToday: { booleanValue: true },
+                },
+              },
+            },
+          },
+        }));
+      }
+      if (url.startsWith('https://web.push.apple.com/')) {
+        pushedEndpoints.push(url);
+        return new Response('', { status: 201 });
+      }
+      if (url.startsWith('https://qstash.test.local/v2/publish/')) {
+        qstashPublished = true;
+        return new Response(JSON.stringify({ messageId: 'msg_next' }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    }) as typeof fetch;
+
+    const { deliverWorkoutReminder } = await import('../lib/server/workoutReminders');
+    const result = await deliverWorkoutReminder({ uid, revision, jobId, fireAt, isRelay: false });
+    assert.equal(result.status, 200);
+    assert.equal(result.body, 'Sent');
+    assert.equal(qstashPublished, true);
+    // Must cap to the 3 newest devices (highest TTLs: token-5, token-4, token-3)
+    assert.equal(pushedEndpoints.length, 3);
+    assert.deepEqual(pushedEndpoints.sort(), [
+      'https://web.push.apple.com/token-3',
+      'https://web.push.apple.com/token-4',
+      'https://web.push.apple.com/token-5',
+    ]);
+    // Cold start total: 1 Redis load + 1 OAuth + 1 Firestore + 3 pushes + 1 Redis finish + 1 QStash = 8 <= 10!
+    assert.ok(calls <= 8, `Expected <= 8 subrequests on cold start, got ${calls}`);
+  } finally {
+    globalThis.fetch = origFetch;
+    Object.keys(process.env).forEach(k => { if (!(k in prevEnv)) delete process.env[k]; });
+    Object.assign(process.env, prevEnv);
+  }
+});
