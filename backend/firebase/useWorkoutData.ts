@@ -440,6 +440,30 @@ export function useWorkoutData({ uid, hasPlusAccess, now }: UseWorkoutDataOption
     catch (error) { splitCache.current?.forget(mutationId); throw error; }
   }, [uid, beginSplitChange]);
 
+  const updateSplitsRestSeconds = useCallback(async ({ items }: { items: any[] }) => {
+    const firestore = db;
+    if (!uid || !firestore || !items.length) return;
+    const existingIds = new Set((remoteSplits?.sessions ?? []).map(item => item.id));
+    const updatable = items.filter(item => existingIds.has(item.id));
+    if (!updatable.length) return;
+    const updatedById = new Map(updatable.map(item => [item.id, item]));
+    const nowMs = Date.now();
+    await commitSplitChange(
+      documents => documents.map(document => {
+        const updated = updatedById.get(document.clientId);
+        return updated ? { ...document, data: { ...document.data, moves: updated.moves } } : document;
+      }),
+      batch => {
+        updatable.forEach(item => {
+          batch.update(doc(firestore, 'users', uid, 'splits', splitDocumentId(item.id)), {
+            'data.moves': item.moves,
+            updatedAt: nowMs,
+          });
+        });
+      },
+    );
+  }, [uid, remoteSplits, commitSplitChange]);
+
   const syncHistory = useCallback(async ({ items }: { items: WorkoutRecord[] }) => {
     if (!uid || !db) return;
     for (let offset = 0; offset < items.length; offset += 450) {
@@ -605,6 +629,7 @@ export function useWorkoutData({ uid, hasPlusAccess, now }: UseWorkoutDataOption
     loadHistoryDate,
     loadHistoryRange,
     syncSplits,
+    updateSplitsRestSeconds,
     syncHistory,
     upsertHistoryItem,
     deleteHistoryItem,

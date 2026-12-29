@@ -412,7 +412,7 @@ function WorkoutApp({welcomeMessage,billing,workoutData}:{welcomeMessage?:string
  const [pendingOnboardingPreferences,setPendingOnboardingPreferences]=useState<OnboardingPreferences|null>(null);
  const {
   remoteSettings,remoteSplits,remoteHistoryResults,remoteHistoryStatus,remoteHistoryWeek,remoteCollectionsVersion,loadMoreHistory,loadHistoryDate,loadHistoryRange,remoteDataError,retryRemoteData,
-  syncSplits:syncSplitsCloud,syncHistory:syncHistoryCloud,
+  syncSplits:syncSplitsCloud,updateSplitsRestSeconds:updateSplitsRestSecondsCloud,syncHistory:syncHistoryCloud,
   upsertHistoryItem:upsertHistoryItemCloud,deleteHistoryItem:deleteHistoryCloud,
   upsertSplit:upsertSplitCloud,appendSplitExercise:appendSplitExerciseCloud,updateSplitSetTargets:updateSplitSetTargetsCloud,deleteSplit:deleteSplitCloud,reorderSplitPositions:reorderSplitPositionsCloud,
   saveSettings:saveSettingsCloud,saveScheduleOverrides:saveScheduleOverridesCloud,saveRestDay:saveRestDayCloud,
@@ -595,7 +595,7 @@ function WorkoutApp({welcomeMessage,billing,workoutData}:{welcomeMessage?:string
   if(nextFocus)setFocusDraft(nextFocus);
   setWorking(current=>current?({...current,moves:current.moves.map(move=>({...move,restSeconds:nextRest}))}):current);
   if(isAuthenticated&&userSplits.length>0){
-   await syncSplitsCloud({items:userSplits});
+   await updateSplitsRestSecondsCloud({items:userSplits});
   }
   return nextFocus;
  };

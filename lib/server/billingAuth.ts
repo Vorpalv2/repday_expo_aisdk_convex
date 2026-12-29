@@ -67,9 +67,9 @@ export async function billingUser(request: Request, bucket = 'billing', rateLimi
   }
   return { uid: user.localId, email: user.email || '' };
 }
-export async function readBillingBody(request: Request) {
+export async function readBillingBody(request: Request, maxLength = 250_000) {
   const text = await request.text();
-  if (text.length > 250_000) throw new ServerError(413, 'The request is too large.');
+  if (text.length > maxLength) throw new ServerError(413, 'The request is too large.');
   try { const parsed=JSON.parse(text); if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw new Error('Invalid body');return parsed; } catch { throw new ServerError(400, 'Invalid request.'); }
 }
 export function billingResponse(value: unknown, status = 200) { return Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } }); }
