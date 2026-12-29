@@ -591,25 +591,45 @@ function WorkoutApp({welcomeMessage,billing,workoutData}:{welcomeMessage?:string
   const nextSessions=sessions.map(item=>({...item,moves:item.moves.map(move=>({...move,restSeconds:nextRest}))}));
   const nextFocus=focusDraft?({...focusDraft,session:{...focusDraft.session,moves:focusDraft.session.moves.map(move=>({...move,restSeconds:nextRest}))}}):null;
   const userSplits=withoutSampleSplits(nextSessions);
-  if(isAuthenticated&&userSplits.length>0){
-   await syncSplitsCloud({items:userSplits});
-  }
   setSessions(nextSessions);
   if(nextFocus)setFocusDraft(nextFocus);
   setWorking(current=>current?({...current,moves:current.moves.map(move=>({...move,restSeconds:nextRest}))}):current);
+  if(isAuthenticated&&userSplits.length>0){
+   await syncSplitsCloud({items:userSplits});
+  }
   return nextFocus;
+ };
+ const saveRestPreferenceImmediately=async(seconds:60|90|120|180)=>{
+  if(settingsSaveBusy)return;
+  setSettingsSaveBusy(true);
+  try{
+   const nextRest=String(seconds);
+   const nextFocus=focusDraft?({...focusDraft,session:{...focusDraft.session,moves:focusDraft.session.moves.map(move=>({...move,restSeconds:nextRest}))}}):null;
+   const nextSettings:SettingsDraft={...committedSettings,restPreferenceSeconds:seconds};
+   skipNextSettingsAutosave.current=true;
+   // Save settings FIRST so remoteSettings.restPreferenceSeconds is updated before splitsRevision fires.
+   await saveSettingsCloud({restDays,autoRestNextDate,focusDraft:nextFocus,selectedSessionId:selected,...nextSettings});
+   setRestPreferenceSeconds(seconds);
+   setRestDurationSeconds(seconds);
+   setSettingsDraft(current=>current?({...current,restPreferenceSeconds:seconds}):null);
+   await applyRestToAllSplits(seconds);
+   setModal(null);
+   notifyToast(`Rest timer set to ${seconds}s across all splits`);
+  }catch(error){
+   notifyToast(error instanceof Error?error.message:'Could not update rest timer.');
+  }finally{
+   setSettingsSaveBusy(false);
+  }
  };
  const saveSettingsDraft=async()=>{
   if(!settingsDraft||settingsSaveBusy)return;
   setSettingsSaveBusy(true);
   try{
    const restChanged=settingsDraft.restPreferenceSeconds!==restPreferenceSeconds;
-   let nextFocusDraft=focusDraft;
-   if(restChanged){
-    nextFocusDraft=await applyRestToAllSplits(settingsDraft.restPreferenceSeconds);
-   }
-   await saveSettingsCloud({restDays,autoRestNextDate,focusDraft:nextFocusDraft,selectedSessionId:selected,...settingsDraft});
+   const nextRest=String(settingsDraft.restPreferenceSeconds);
+   const nextFocusDraft=restChanged&&focusDraft?({...focusDraft,session:{...focusDraft.session,moves:focusDraft.session.moves.map(move=>({...move,restSeconds:nextRest}))}}):focusDraft;
    skipNextSettingsAutosave.current=JSON.stringify(settingsDraft)!==JSON.stringify(committedSettings);
+   await saveSettingsCloud({restDays,autoRestNextDate,focusDraft:nextFocusDraft,selectedSessionId:selected,...settingsDraft});
    setWeeklyPlan(settingsDraft.weeklyPlan);
    setTheme(settingsDraft.theme);
    setActivityDefaultCollapsed(settingsDraft.activityDefaultCollapsed);
@@ -623,6 +643,9 @@ function WorkoutApp({welcomeMessage,billing,workoutData}:{welcomeMessage?:string
    setCountry(settingsDraft.country);
    setTimeZone(settingsDraft.timeZone);
    setSettingsDraft(null);
+   if(restChanged){
+    await applyRestToAllSplits(settingsDraft.restPreferenceSeconds);
+   }
    notifyToast(restChanged?`Preferences saved · splits updated to ${settingsDraft.restPreferenceSeconds}s rest`:'Preferences saved');
   }catch(error){
    notifyToast(error instanceof Error?error.message:'Could not save preferences.');
@@ -1022,7 +1045,7 @@ function WorkoutApp({welcomeMessage,billing,workoutData}:{welcomeMessage?:string
    </SafeAreaView>}
    {modal==='trainingPlan'&&<SafeAreaView style={styles.modalScreen}><TrainingPlanBuilder rebuilding goal={trainingGoal} restSeconds={restPreferenceSeconds} initialPreferences={guidedPreferences} palette={{bg:themePalettes[currentTheme].bg,ink:themePalettes[currentTheme].ink,muted:themePalettes[currentTheme].muted,blue:themePalettes[currentTheme].blue,surface:themePalettes[currentTheme].surface,soft:themePalettes[currentTheme].soft,border:themePalettes[currentTheme].line}} onCancel={()=>setModal(null)} onUse={saveGuidedPlan}/></SafeAreaView>}
    {modal==='weeklyPlan'&&<SafeAreaView style={styles.modalScreen}><ModalTop title="Weekly plan" onClose={()=>setModal(null)}/><Text style={styles.planIntro}>Set a workout or rest day for each day. These changes are included when you save your preferences.</Text><ScrollView contentContainerStyle={styles.planList}>{WEEK_DAYS.map((day,index)=>{const sessionId=displayedSettings.weeklyPlan[index];const plannedSession=sessions.find(item=>item.id===sessionId);const label=!Object.prototype.hasOwnProperty.call(displayedSettings.weeklyPlan,index)?'Not set':sessionId===null?'Rest day':plannedSession?.name??'Workout split';return <Pressable key={day} accessibilityRole="button" accessibilityLabel={`Edit ${day}: ${label}`} style={styles.planOption} onPress={()=>{setPlanReturnToPreferences(true);setPlanDay(index);setPlanDateKey(null);setModal('plan');}}><View style={[styles.planThumb,{backgroundColor:themeColor('#edf4fc','background')}]}><Text style={{fontSize:15,fontWeight:'900',color:themeColor('#3478f6','text')}}>{day.slice(0,2).toUpperCase()}</Text></View><View style={{flex:1}}><Text style={styles.focusTitle}>{day}</Text><Text style={styles.subtle}>{label}</Text></View><Text style={styles.cardChevron}>›</Text></Pressable>;})}</ScrollView></SafeAreaView>}
-   {modal==='preference'&&<SafeAreaView style={styles.modalScreen}><ModalTop title={preferenceTitles[preferenceKind]} onClose={()=>setModal(null)}/><ScrollView contentContainerStyle={styles.planList}>{preferenceKind==='rest'&&<Text style={[styles.subtle,{marginBottom:12,lineHeight:19}]}>Saving a new rest timer updates the rest between sets across all of your saved splits. You can still override individual exercises inside any split.</Text>}{preferenceOptions.map(option=><Pressable key={option.id} accessibilityRole="button" accessibilityState={{selected:selectedPreferenceId===option.id}} onPress={()=>{if(preferenceKind==='goal')stageSettings({trainingGoal:option.id as TrainingGoal});else if(preferenceKind==='rest')stageSettings({restPreferenceSeconds:Number(option.id) as 60|90|120|180});else if(preferenceKind==='unit')stageSettings({weightUnit:option.id as WeightUnit});else stageSettings({remindersEnabled:option.id==='on'});setModal(null);}} style={[styles.planOption,selectedPreferenceId===option.id&&{backgroundColor:themeColor('#edf4fc','background'),borderRadius:18}]}><View style={[styles.planThumb,{backgroundColor:themeColor('#edf4fc','background')}]}><Text style={{fontSize:17,fontWeight:'900',color:themeColor('#3478f6','text')}}>{preferenceKind==='unit'?option.id:preferenceKind==='rest'?'◷':preferenceKind==='reminders'?'◉':'↗'}</Text></View><View style={{flex:1}}><Text style={styles.focusTitle}>{option.label}</Text><Text style={styles.subtle}>{option.detail}</Text></View>{selectedPreferenceId===option.id?<Text style={styles.planCheck}>✓</Text>:null}</Pressable>)}{preferenceKind==='rest'&&sessions.some(item=>item.moves.some(move=>Number(move.restSeconds??restPreferenceSeconds)!==displayedSettings.restPreferenceSeconds))&&<Pressable accessibilityRole="button" disabled={settingsSaveBusy} onPress={async()=>{setSettingsSaveBusy(true);try{const nextFocus=await applyRestToAllSplits(displayedSettings.restPreferenceSeconds);if(displayedSettings.restPreferenceSeconds!==restPreferenceSeconds){await saveSettingsCloud({restDays,autoRestNextDate,focusDraft:nextFocus,selectedSessionId:selected,...displayedSettings});setRestDurationSeconds(displayedSettings.restPreferenceSeconds);setRestPreferenceSeconds(displayedSettings.restPreferenceSeconds);setSettingsDraft(null);}setModal(null);notifyToast(`Updated all splits to ${displayedSettings.restPreferenceSeconds}s rest`);}catch(error){notifyToast(error instanceof Error?error.message:'Could not update split rest timers.');}finally{setSettingsSaveBusy(false);}}} style={[styles.darkButton,{marginTop:18,opacity:settingsSaveBusy?.6:1}]}><Text style={styles.darkButtonText}>{settingsSaveBusy?'Updating splits…':`Apply ${displayedSettings.restPreferenceSeconds}s to all saved splits`}</Text></Pressable>}</ScrollView></SafeAreaView>}
+   {modal==='preference'&&<SafeAreaView style={styles.modalScreen}><ModalTop title={preferenceTitles[preferenceKind]} onClose={()=>setModal(null)}/><ScrollView contentContainerStyle={styles.planList}>{preferenceKind==='rest'&&<Text style={[styles.subtle,{marginBottom:12,lineHeight:19}]}>Tap any duration to save and apply it to every exercise across your saved splits right away. You can still customize individual exercises inside any split.</Text>}{preferenceOptions.map(option=><Pressable key={option.id} accessibilityRole="button" disabled={settingsSaveBusy} accessibilityState={{selected:selectedPreferenceId===option.id}} onPress={()=>{if(preferenceKind==='goal'){stageSettings({trainingGoal:option.id as TrainingGoal});setModal(null);}else if(preferenceKind==='rest'){void saveRestPreferenceImmediately(Number(option.id) as 60|90|120|180);}else if(preferenceKind==='unit'){stageSettings({weightUnit:option.id as WeightUnit});setModal(null);}else{stageSettings({remindersEnabled:option.id==='on'});setModal(null);}}} style={[styles.planOption,selectedPreferenceId===option.id&&{backgroundColor:themeColor('#edf4fc','background'),borderRadius:18},settingsSaveBusy&&{opacity:.6}]}><View style={[styles.planThumb,{backgroundColor:themeColor('#edf4fc','background')}]}><Text style={{fontSize:17,fontWeight:'900',color:themeColor('#3478f6','text')}}>{preferenceKind==='unit'?option.id:preferenceKind==='rest'?'◷':preferenceKind==='reminders'?'◉':'↗'}</Text></View><View style={{flex:1}}><Text style={styles.focusTitle}>{option.label}</Text><Text style={styles.subtle}>{option.detail}</Text></View>{selectedPreferenceId===option.id?<Text style={styles.planCheck}>✓</Text>:null}</Pressable>)}{preferenceKind==='rest'&&settingsSaveBusy&&<View style={{flexDirection:'row',alignItems:'center',justifyContent:'center',gap:8,marginTop:16}}><ActivityIndicator size="small" color={colors.blue}/><Text style={styles.subtle}>Updating rest timer across your splits…</Text></View>}</ScrollView></SafeAreaView>}
    {modal==='country'&&<SafeAreaView style={styles.modalScreen}><ModalTop title="Country & time zone" onClose={()=>setModal(null)}/><Text style={styles.planIntro}>Choose the time zone to use for the clock on your Home screen.</Text><ScrollView contentContainerStyle={styles.planList}>{COUNTRY_TIME_ZONES.map(option=><Pressable key={option.label} style={styles.planOption} onPress={()=>{stageSettings({country:option.country,timeZone:option.timeZone});setModal(null)}}><View style={[styles.planThumb,{backgroundColor:themeColor('#edf4fc','background')}]}><Text style={{fontSize:25}}>◷</Text></View><View style={{flex:1}}><Text style={styles.focusTitle}>{option.label}</Text><Text style={styles.subtle}>{option.timeZone}</Text></View>{displayedSettings.country===option.country&&displayedSettings.timeZone===option.timeZone?<Text style={styles.planCheck}>✓</Text>:null}</Pressable>)}</ScrollView></SafeAreaView>}
    {modal==='plan'&&planDay!==null&&(()=>{
     const dateLabel=planDateKey?formatDateKeyShort(planDateKey):null;
