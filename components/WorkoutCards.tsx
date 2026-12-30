@@ -2,10 +2,12 @@ import React, {useEffect, useRef, useState} from 'react';
 import {Pressable, ScrollView, StyleSheet, Text, TextInput, View, type StyleProp, type ViewStyle} from 'react-native';
 import {Image} from 'expo-image';
 import {MediaModeIcon, SetActionIcon} from './WorkoutIcons';
-import type {Move, WeightUnit} from '../backend/contracts';
+import {exerciseMediaImageStyle} from '../lib/exerciseMediaStyle';
+import type {Move, WeightUnit, WorkoutTheme} from '../backend/contracts';
 
 type Props = {
   moves: Move[];
+  theme: WorkoutTheme;
   palette: {ink:string;muted:string;blue:string;surface:string;surfaceAlt:string;line:string;button:string;buttonText:string};
   titleFont: string;
   unit: WeightUnit;
@@ -81,8 +83,8 @@ export function WorkoutCards(p:Props) {
         return <View key={move.key} style={{width,height:pageHeight,paddingHorizontal:16,paddingBottom:6}} accessibilityElementsHidden={mi!==index} importantForAccessibility={mi===index?'auto':'no-hide-descendants'}>
           <View style={[s.card,{flex:1,minHeight:0,borderColor:c.line,backgroundColor:c.surface}]}>
             <View style={[s.cardHead,{flexShrink:0,padding:compact?8:10,backgroundColor:c.surfaceAlt}]}><Text numberOfLines={2} style={{flex:1,minWidth:0,fontFamily:p.titleFont,fontSize:compact?19:22,color:c.ink}}>{move.name}</Text>{!p.halfView&&<Pressable accessibilityRole="button" accessibilityLabel={`Switch exercise media to ${p.mediaMode==='image'?'GIF':'image'}`} accessibilityHint={`Currently showing ${p.mediaMode}.`} accessibilityState={{disabled:!media.image||!media.gif}} disabled={!media.image||!media.gif} onPress={()=>p.onMediaMode(p.mediaMode==='image'?'gif':'image')} style={{width:38,height:36,borderRadius:12,backgroundColor:c.surface,alignItems:'center',justifyContent:'center',opacity:(!media.image||!media.gif)?0.4:1}}><MediaModeIcon mode={p.mediaMode} color={c.blue} size={19}/></Pressable>}{p.renderActions(move)}</View>
-            {p.halfView?<View style={s.halfReadouts}>{mi===index&&p.renderMediaOverlay(true)}</View>:(<>            <View style={[s.media,{flex:1,minHeight:0,backgroundColor:'#fff'}]}>
-              {source&&!failed?<View style={{alignSelf:'stretch',flex:1}}><Image source={{uri:source}} style={StyleSheet.absoluteFill} contentFit="contain" autoplay={mi===index&&p.mediaMode==='gif'} cachePolicy="disk" accessibilityLabel={`${move.name} ${p.mediaMode==='gif'?'demonstration':'image'}`} onError={()=>setFailedMedia(current=>({...current,[source]:true}))}/></View>:<Text style={{color:'#9298a1',textAlign:'center'}}>Exercise media unavailable</Text>}
+            {p.halfView?<View style={s.halfReadouts}>{mi===index&&p.renderMediaOverlay(true)}</View>:(<>            <View style={[s.media,{flex:1,minHeight:0,backgroundColor:c.surface}]}>
+              {source&&!failed?<View style={{alignSelf:'stretch',flex:1}}><Image source={{uri:source}} style={[StyleSheet.absoluteFill,exerciseMediaImageStyle(p.theme)]} contentFit="contain" autoplay={mi===index&&p.mediaMode==='gif'} cachePolicy="disk" accessibilityLabel={`${move.name} ${p.mediaMode==='gif'?'demonstration':'image'}`} onError={()=>setFailedMedia(current=>({...current,[source]:true}))}/></View>:<Text style={{color:c.muted,textAlign:'center'}}>Exercise media unavailable</Text>}
               {mi===index&&<View style={s.mediaReadouts}>{p.renderMediaOverlay()}</View>}
             </View></>)}
             <View style={[s.editor,{flexShrink:0,padding:compact?8:12}]}>
