@@ -210,7 +210,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 18,
     paddingTop: 4,
     paddingBottom: 2,
-    zIndex: 40,
   },
   pill: {
     flexDirection: 'row',
