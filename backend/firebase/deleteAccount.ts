@@ -17,6 +17,7 @@ import { deleteObject, ref } from 'firebase/storage';
 import { auth, db, storage } from './client';
 import { billingRequest } from '../billing';
 import { reauthenticateGoogleUser } from './googleSignIn';
+import { clearOfflineUserCache } from '../../lib/offlineSyncQueue';
 
 const USER_COLLECTIONS = ['settings', 'splits', 'history', 'activeWorkouts', 'profilePhotos', 'coachConversations', 'bcaReports'] as const;
 
@@ -126,5 +127,6 @@ export async function deleteFirebaseAccount(user: User, password?: string, onPro
   await billingRequest('/api/billing/delete-account', {});
   onProgress?.('Deleting your Repday data…');
   await clearUserData(user.uid, onProgress);
+  await clearOfflineUserCache(user.uid);
   await deleteUser(user);
 }

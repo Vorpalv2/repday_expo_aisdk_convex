@@ -64,6 +64,13 @@ function startup(cached = false, initialized = true) {
     '../../lib/restDays': { restDayKey },
     './scheduleWrites': {},
     '../billing': {},
+    '../../lib/workoutReminders': {
+      DEFAULT_WORKOUT_REMINDER: { enabled: false, time: '07:30', mode: 'weeklyPlan', days: [0, 1, 2, 3, 4], skipIfWorkedOutToday: true },
+    },
+    '../../lib/offlineSyncQueue': {
+      loadOfflineSettingsSnapshot: async () => null,
+      saveOfflineSettingsSnapshot: async () => {},
+    },
     './historyQueries': {
       weekHistoryQuery: () => ({ kind: 'history' }),
       mergeHistoryWeek: (old: any[], next: any[]) => [...old, ...next],

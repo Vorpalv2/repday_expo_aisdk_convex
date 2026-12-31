@@ -26,6 +26,7 @@ import { persistRestDay, persistScheduleOverrides } from './scheduleWrites';
 import { activityWeek } from '../../lib/activityWeek';
 import { restDayKey } from '../../lib/restDays';
 import { DEFAULT_WORKOUT_REMINDER, type WorkoutReminderConfig } from '../../lib/workoutReminders';
+import { loadOfflineSettingsSnapshot, saveOfflineSettingsSnapshot } from '../../lib/offlineSyncQueue';
 import { mergeHistoryWeek, olderHistoryQuery, weekHistoryQuery } from './historyQueries';
 import type {
   WorkoutBackendBindings,
@@ -185,10 +186,16 @@ export function useWorkoutData({ uid, hasPlusAccess, now }: UseWorkoutDataOption
       },
       error: error => {
         console.warn('[Repday] Split cache refresh failed', error);
-        setRemoteDataError('Could not refresh your workout splits. Your cached splits are available; check your connection and retry.');
+        const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+        if (!offline) setRemoteDataError('Could not refresh your workout splits. Your cached splits are available; check your connection and retry.');
       },
     });
     splitCache.current = coordinator;
+    // Hydrate cached settings snapshot immediately so offline gym opens never block on Firestore.
+    void loadOfflineSettingsSnapshot(uid).then(cached => {
+      if (cancelled || !cached) return;
+      setRemoteSettings(current => (current?.userId === uid ? current : cached));
+    });
     const unsubscribeSettings = onSnapshot(settingsRef, { includeMetadataChanges: true }, snapshot => {
       if (cancelled) return;
       // A cold cache cannot tell us that the account has no settings. Wait for
@@ -203,6 +210,9 @@ export function useWorkoutData({ uid, hasPlusAccess, now }: UseWorkoutDataOption
       } as WorkoutSettings;
       remoteSettingsSignature.current = { uid, value: settingsSignature(settings) };
       setRemoteSettings(settings);
+      if (settings.initialized) {
+        void saveOfflineSettingsSnapshot(uid, settings);
+      }
       // Cached or speculative local settings must not certify a cache revision.
       if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) return;
       if (validRevision(fields.splitsRevision)) {
@@ -227,7 +237,8 @@ export function useWorkoutData({ uid, hasPlusAccess, now }: UseWorkoutDataOption
     }, error => {
       if (cancelled) return;
       console.warn('[Repday] Settings listener failed', error);
-      setRemoteDataError('Could not connect to your account data. Check your connection and try again.');
+      const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+      if (!offline) setRemoteDataError('Could not connect to your account data. Check your connection and try again.');
     });
     return () => {
       cancelled = true;
@@ -323,7 +334,8 @@ export function useWorkoutData({ uid, hasPlusAccess, now }: UseWorkoutDataOption
       if (cancelled) return;
       console.warn('[Repday] Current-week history failed', error);
       setRemoteHistoryStatus('CanLoadMore');
-      setRemoteDataError('Could not load this week’s workouts. Check your connection and try again.');
+      const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+      if (!offline) setRemoteDataError('Could not load this week’s workouts. Check your connection and try again.');
     };
     if (liveSyncEnabled) {
       // The listener supplies both the initial week and subsequent changes;
