@@ -9,8 +9,8 @@ function serial(task) {
 const STATE_CACHE = 'repday-rest-alert-state-v1';
 const STATE_URL = new URL('/__repday-rest-alert-state', self.location.origin).href;
 const SHELL_CACHE = 'repday-shell-v1';
-const MEDIA_CACHE = 'repday-exercise-media-v2';
-const EXERCISE_DATASET_PREFIX = 'https://raw.githubusercontent.com/hasaneyldrm/exercises-dataset/7455efae41b330c265e7cd4b78dfa848e7ce5ebd/';
+const MEDIA_CACHE = 'repday-exercise-media-v3';
+const EXERCISE_DATASET_PREFIX = 'https://raw.githubusercontent.com/Vorpalv2/exercises-dataset/7455efae41b330c265e7cd4b78dfa848e7ce5ebd/';
 const MAX_MEDIA_ENTRIES = 160;
 
 async function readState() {
